@@ -2,7 +2,7 @@ const router = require('express').Router();
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const axios = require('axios');
-const { randomUUID } = require('crypto');
+const { randomUUID, randomBytes } = require('crypto');
 const db = require('../db');
 const { JWT_SECRET, SERVER_MODE, checkUsernameConflict, authenticateToken } = require('../middleware/auth');
 const { computePermissionsForUser, computePermissionKeysForUser } = require('../permissions');
@@ -11,6 +11,77 @@ const { isBlockedUsername } = require('../usernameBlocklist');
 const { getSetting } = require('../settings');
 const { AUDIT_ACTIONS, logAuditAction } = require('../lib/auditLog');
 const { DEFAULT_AVATAR_URL } = require('../lib/defaultAvatar');
+const QRCode = require('qrcode');
+const localTotp = require('../lib/localTotp');
+
+function validLocalUsername(username) {
+  return typeof username === 'string' && /^[a-zA-Z0-9_]{4,32}$/.test(username);
+}
+
+function localTotpTransportSecure(req, res) {
+  if (req.secure && !req.get('X-CatRealm-Gateway-Origin')) return true;
+  res.status(403).json({ error: 'Realm authenticator sign-in requires an HTTPS realm connection' });
+  return false;
+}
+
+function localRegistrationOpen(res) {
+  if (SERVER_MODE === 'central_only') {
+    res.status(403).json({ error: 'This server uses CatRealm central accounts only. Register at catrealm.app' });
+    return false;
+  }
+  if (process.env.REGISTRATION_OPEN === 'false') {
+    res.status(403).json({ error: 'Registration is closed on this server' });
+    return false;
+  }
+  return true;
+}
+
+async function localUsernameAvailable(username) {
+  if (SERVER_MODE === 'decentral_only' && isBlockedUsername(username)) return false;
+  if (SERVER_MODE === 'mixed' && await checkUsernameConflict(username)) return false;
+  return !db.prepare('SELECT 1 FROM users WHERE username = ?').get(username);
+}
+
+function addLocalUser(username, password, method, encryptedTotpSecret = null, totpStep = null) {
+  const id = randomUUID();
+  const welcomeEnabled = getSetting('welcome_board_enabled', '0') === '1';
+  db.prepare(`
+    INSERT INTO users (id, username, password, avatar, local_auth_method, local_totp_secret, local_totp_last_step, onboarding_completed)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(id, username, password, DEFAULT_AVATAR_URL || null, method, encryptedTotpSecret, totpStep, welcomeEnabled ? 0 : 1);
+  const defaultRole = db.prepare('SELECT id FROM roles WHERE is_default = 1').get();
+  if (defaultRole) db.prepare('INSERT OR IGNORE INTO user_roles (user_id, role_id) VALUES (?, ?)').run(id, defaultRole.id);
+  return { id, welcomeEnabled };
+}
+
+function localRegistrationResponse(id, username, welcomeEnabled) {
+  announceMemberJoin();
+  logAuditAction(AUDIT_ACTIONS.MEMBER_JOIN, id, {
+    targetType: 'user', targetId: id, details: { username, account_type: 'local' },
+  });
+  const permissions = computePermissionsForUser(id, 'member', 0, db);
+  const token = jwt.sign({ id, username, role: 'member', is_owner: 0, permissions }, JWT_SECRET, { expiresIn: '7d' });
+  return { token, user: {
+    id, username, role: 'member', isOwner: false, permissions,
+    permissionKeys: computePermissionKeysForUser(id, 'member', 0, db),
+    accountType: 'local', status: 'online', onboardingCompleted: !welcomeEnabled,
+  } };
+}
+
+function localAuthLocked(username) {
+  const row = db.prepare('SELECT attempts, window_started_at FROM local_auth_failures WHERE username = ?').get(username.toLowerCase());
+  return !!row && row.attempts >= 10 && row.window_started_at > Math.floor(Date.now() / 1000) - 900;
+}
+
+function recordLocalAuthFailure(username) {
+  const now = Math.floor(Date.now() / 1000);
+  db.prepare(`
+    INSERT INTO local_auth_failures (username, attempts, window_started_at) VALUES (?, 1, ?)
+    ON CONFLICT(username) DO UPDATE SET
+      attempts = CASE WHEN window_started_at <= ? THEN 1 ELSE attempts + 1 END,
+      window_started_at = CASE WHEN window_started_at <= ? THEN excluded.window_started_at ELSE window_started_at END
+  `).run(username.toLowerCase(), now, now - 900, now - 900);
+}
 
 function consumeInviteForRejoin(inviteCode) {
   const code = String(inviteCode || '').trim();
@@ -50,17 +121,12 @@ function announceMemberJoin() {
 }
 
 router.post('/register', async (req, res) => {
-  if (SERVER_MODE === 'central_only') {
-    return res.status(403).json({ error: 'This server uses CatRealm central accounts only. Register at catrealm.app' });
-  }
-  if (process.env.REGISTRATION_OPEN === 'false') {
-    return res.status(403).json({ error: 'Registration is closed on this server' });
-  }
+  if (!localRegistrationOpen(res)) return;
 
   const { username, password } = req.body;
   if (typeof username !== 'string' || typeof password !== 'string' || !username || !password) return res.status(400).json({ error: 'Username and password required' });
   if (username.length < 4 || username.length > 32) return res.status(400).json({ error: 'Username must be 4-32 characters' });
-  if (password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters' });
+  if (Array.from(password).length < 15 || Buffer.byteLength(password, 'utf8') > 72) return res.status(400).json({ error: 'Password must be at least 15 characters and at most 72 bytes' });
   if (!/^[a-zA-Z0-9_]+$/.test(username)) return res.status(400).json({ error: 'Username can only contain letters, numbers, and underscores' });
   if (SERVER_MODE === 'decentral_only' && isBlockedUsername(username)) {
     return res.status(409).json({ error: 'That username is reserved. Please choose another username.' });
@@ -77,31 +143,69 @@ router.post('/register', async (req, res) => {
   const existing = db.prepare('SELECT id FROM users WHERE username = ?').get(username);
   if (existing) return res.status(409).json({ error: 'Username already taken' });
 
-  const id = randomUUID();
-  const hashed = bcrypt.hashSync(password, 10);
-  db.prepare('INSERT INTO users (id, username, password, avatar) VALUES (?, ?, ?, ?)')
-    .run(id, username, hashed, DEFAULT_AVATAR_URL || null);
-  const defaultRole = db.prepare('SELECT id FROM roles WHERE is_default = 1').get();
-  if (defaultRole) {
-    db.prepare('INSERT OR IGNORE INTO user_roles (user_id, role_id) VALUES (?, ?)').run(id, defaultRole.id);
-  }
+  const { id, welcomeEnabled } = addLocalUser(username, bcrypt.hashSync(password, 10), 'password');
+  res.status(201).json(localRegistrationResponse(id, username, welcomeEnabled));
+});
 
-  const welcomeEnabled = getSetting('welcome_board_enabled', '0') === '1';
-  if (welcomeEnabled) {
-    db.prepare('UPDATE users SET onboarding_completed = 0 WHERE id = ?').run(id);
-  }
+// TOTP-only local registration: issue a short-lived setup, then create the user
+// only after a code proves that the authenticator has the realm-owned secret.
+router.post('/register/totp/start', async (req, res) => {
+  if (!localRegistrationOpen(res)) return;
+  if (!localTotpTransportSecure(req, res)) return;
+  const username = req.body?.username;
+  if (!validLocalUsername(username)) return res.status(400).json({ error: 'Username must be 4-32 letters, numbers, or underscores' });
+  if (!await localUsernameAvailable(username)) return res.status(409).json({ error: 'Username is unavailable' });
 
-  announceMemberJoin();
-  logAuditAction(AUDIT_ACTIONS.MEMBER_JOIN, id, {
-    targetType: 'user',
-    targetId: id,
-    details: { username, account_type: 'local' },
+  const secret = localTotp.generateSecret();
+  const enrollmentId = randomBytes(32).toString('hex');
+  const expiresAt = Math.floor(Date.now() / 1000) + 600;
+  db.prepare('DELETE FROM local_totp_enrollments WHERE expires_at < ?').run(Math.floor(Date.now() / 1000));
+  db.prepare('INSERT INTO local_totp_enrollments (id, username, secret, expires_at) VALUES (?, ?, ?, ?)')
+    .run(enrollmentId, username, localTotp.encryptSecret(secret), expiresAt);
+  const realmName = getSetting('server_name', process.env.SERVER_NAME || 'CatRealm Server');
+  const otpauthUri = localTotp.provisioningUri(username, realmName, secret);
+  const qrCode = await QRCode.toDataURL(otpauthUri, { errorCorrectionLevel: 'M', margin: 2 });
+  res.set('Cache-Control', 'no-store');
+  res.json({ enrollmentId, qrCode, manualCode: secret, expiresAt });
+});
+
+router.post('/register/totp/confirm', async (req, res) => {
+  if (!localRegistrationOpen(res)) return;
+  if (!localTotpTransportSecure(req, res)) return;
+  const { enrollmentId, code } = req.body || {};
+  if (typeof enrollmentId !== 'string' || !/^[a-f0-9]{64}$/.test(enrollmentId) || typeof code !== 'string') {
+    return res.status(400).json({ error: 'Enrollment and six-digit code required' });
+  }
+  const pending = db.prepare('SELECT * FROM local_totp_enrollments WHERE id = ? AND expires_at > ?')
+    .get(enrollmentId, Math.floor(Date.now() / 1000));
+  if (!pending) return res.status(400).json({ error: 'Enrollment expired. Start again.' });
+  const secret = localTotp.decryptSecret(pending.secret);
+  const step = localTotp.matchingStep(code, secret);
+  if (step === null) return res.status(401).json({ error: 'Invalid authenticator code' });
+  if (!await localUsernameAvailable(pending.username)) return res.status(409).json({ error: 'Username is unavailable' });
+
+  const recoveryCodes = localTotp.generateRecoveryCodes();
+  let created;
+  try {
+    created = db.transaction(() => {
+      const deleted = db.prepare('DELETE FROM local_totp_enrollments WHERE id = ? AND expires_at > ?')
+        .run(enrollmentId, Math.floor(Date.now() / 1000));
+      if (!deleted.changes) return null;
+      const account = addLocalUser(pending.username, '', 'totp', pending.secret, step);
+      const insertCode = db.prepare('INSERT INTO local_totp_recovery_codes (user_id, code_hash) VALUES (?, ?)');
+      for (const recoveryCode of recoveryCodes) insertCode.run(account.id, localTotp.recoveryCodeHash(recoveryCode));
+      return account;
+    })();
+  } catch (err) {
+    if (err.code?.startsWith('SQLITE_CONSTRAINT')) return res.status(409).json({ error: 'Username is unavailable' });
+    throw err;
+  }
+  if (!created) return res.status(400).json({ error: 'Enrollment expired. Start again.' });
+  res.set('Cache-Control', 'no-store');
+  res.status(201).json({
+    ...localRegistrationResponse(created.id, pending.username, created.welcomeEnabled),
+    recoveryCodes,
   });
-
-  const permissions = computePermissionsForUser(id, 'member', 0, db);
-  const token = jwt.sign({ id, username, role: 'member', is_owner: 0, permissions }, JWT_SECRET, { expiresIn: '7d' });
-  const onboardingCompleted = welcomeEnabled ? false : true;
-  res.status(201).json({ token, user: { id, username, role: 'member', isOwner: false, permissions, permissionKeys: computePermissionKeysForUser(id, 'member', 0, db), accountType: 'local', status: 'online', onboardingCompleted } });
 });
 
 // POST /api/auth/login  (local accounts only — central accounts log in via central auth)
@@ -110,13 +214,39 @@ router.post('/login', (req, res) => {
     return res.status(403).json({ error: 'This server uses CatRealm central accounts only.' });
   }
 
-  const { username, password } = req.body;
-  if (!username || !password) return res.status(400).json({ error: 'Username and password required' });
+  const { username, password, code, method = 'password' } = req.body || {};
+  if (typeof username !== 'string' || !username || username.length > 32 || !['password', 'totp'].includes(method)) {
+    return res.status(400).json({ error: 'Username and sign-in method required' });
+  }
+  if (method === 'totp' && !localTotpTransportSecure(req, res)) return;
+  if (localAuthLocked(username)) return res.status(429).json({ error: 'Too many attempts. Try again later.' });
 
   const user = db.prepare('SELECT * FROM users WHERE username = ?').get(username);
-  if (!user || !bcrypt.compareSync(password, user.password)) {
-    return res.status(401).json({ error: 'Invalid username or password' });
+  let valid = false;
+  if (user && user.account_type !== 'central' && (user.local_auth_method || 'password') === method) {
+    if (method === 'password') {
+      valid = typeof password === 'string' && password.length > 0 && bcrypt.compareSync(password, user.password);
+    } else if (typeof code === 'string') {
+      if (/^[0-9]{6}$/.test(code)) {
+        let step;
+        try { step = localTotp.matchingStep(code, localTotp.decryptSecret(user.local_totp_secret)); }
+        catch { return res.status(503).json({ error: 'Local authenticator is unavailable' }); }
+        if (step !== null) {
+          valid = db.prepare(`UPDATE users SET local_totp_last_step = ?
+            WHERE id = ? AND (local_totp_last_step IS NULL OR local_totp_last_step < ?)`)
+            .run(step, user.id, step).changes === 1;
+        }
+      } else if (/^[a-f0-9]{32}$/i.test(code)) {
+        valid = db.prepare('DELETE FROM local_totp_recovery_codes WHERE user_id = ? AND code_hash = ?')
+          .run(user.id, localTotp.recoveryCodeHash(code)).changes === 1;
+      }
+    }
   }
+  if (!valid) {
+    recordLocalAuthFailure(username);
+    return res.status(401).json({ error: 'Invalid username or credentials' });
+  }
+  db.prepare('DELETE FROM local_auth_failures WHERE username = ?').run(username.toLowerCase());
   if (db.prepare('SELECT 1 FROM bans WHERE user_id = ?').get(user.id)) {
     return res.status(403).json({ error: 'You are banned from this server' });
   }

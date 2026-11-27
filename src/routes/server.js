@@ -63,6 +63,7 @@ router.get('/', (req, res) => {
     description,
     mode,             // 'central_only' | 'mixed' | 'decentral_only'
     registrationOpen: registrationOpen === 'true',
+    localTotpAuth: mode !== 'central_only' && req.secure && !req.get('X-CatRealm-Gateway-Origin'),
     userCount,
     mentionAlias,
     defaultRoleName,

@@ -3,12 +3,21 @@ const assert = require('node:assert/strict');
 const express = require('express');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
+const { authenticator } = require('otplib');
+const localTotp = require('../src/lib/localTotp');
 const { loadModule, makeDatabase } = require('./helpers');
 
 test('new local account usernames require four characters while existing short accounts can log in', async t => {
   const db = makeDatabase();
   t.after(() => db.close());
-  db.exec('ALTER TABLE users ADD COLUMN password TEXT; ALTER TABLE users ADD COLUMN onboarding_completed INTEGER DEFAULT 1');
+  db.exec(`
+    ALTER TABLE users ADD COLUMN password TEXT;
+    ALTER TABLE users ADD COLUMN onboarding_completed INTEGER DEFAULT 1;
+    ALTER TABLE users ADD COLUMN local_auth_method TEXT DEFAULT 'password';
+    ALTER TABLE users ADD COLUMN local_totp_secret TEXT;
+    ALTER TABLE users ADD COLUMN local_totp_last_step INTEGER;
+    CREATE TABLE local_auth_failures (username TEXT PRIMARY KEY, attempts INTEGER, window_started_at INTEGER);
+  `);
   db.prepare('UPDATE users SET password = ? WHERE id = ?').run(bcrypt.hashSync('password123', 4), 'bob');
   const router = loadModule('src/routes/auth.js', {
     '../db': db,
@@ -31,7 +40,7 @@ test('new local account usernames require four characters while existing short a
   const post = async (path, username) => {
     const response = await fetch(`http://127.0.0.1:${server.address().port}/api/auth/${path}`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username, password: 'password123' }),
+      body: JSON.stringify({ username, password: path === 'register' ? 'password123456789' : 'password123' }),
     });
     return { status: response.status, body: await response.json() };
   };
@@ -43,6 +52,75 @@ test('new local account usernames require four characters while existing short a
   assert.equal(accepted.status, 201);
   assert.equal(accepted.body.user.username, 'Nya4');
   assert.equal((await post('login', 'Bob')).status, 200);
+  assert.equal((await post('login', 'Unknown')).status, 401);
+});
+
+test('realm-owned local TOTP enrollment requires confirmation and codes cannot be reused', async t => {
+  const previousKey = process.env.LOCAL_TOTP_ENCRYPTION_KEY;
+  process.env.LOCAL_TOTP_ENCRYPTION_KEY = 'a'.repeat(64);
+  t.after(() => {
+    if (previousKey === undefined) delete process.env.LOCAL_TOTP_ENCRYPTION_KEY;
+    else process.env.LOCAL_TOTP_ENCRYPTION_KEY = previousKey;
+  });
+  const db = makeDatabase();
+  t.after(() => db.close());
+  db.exec(`
+    ALTER TABLE users ADD COLUMN password TEXT;
+    ALTER TABLE users ADD COLUMN onboarding_completed INTEGER DEFAULT 1;
+    ALTER TABLE users ADD COLUMN local_auth_method TEXT DEFAULT 'password';
+    ALTER TABLE users ADD COLUMN local_totp_secret TEXT;
+    ALTER TABLE users ADD COLUMN local_totp_last_step INTEGER;
+    CREATE TABLE local_auth_failures (username TEXT PRIMARY KEY, attempts INTEGER, window_started_at INTEGER);
+    CREATE TABLE local_totp_enrollments (id TEXT PRIMARY KEY, username TEXT, secret TEXT, expires_at INTEGER);
+    CREATE TABLE local_totp_recovery_codes (user_id TEXT, code_hash TEXT, PRIMARY KEY(user_id, code_hash));
+  `);
+  const router = loadModule('src/routes/auth.js', {
+    '../db': db,
+    '../middleware/auth': {
+      JWT_SECRET: 'synthetic-realm-secret', SERVER_MODE: 'decentral_only',
+      checkUsernameConflict: async () => false, authenticateToken: (_req, _res, next) => next(),
+    },
+    '../permissions': { computePermissionsForUser: () => 0, computePermissionKeysForUser: () => [] },
+    '../logger': () => {},
+    '../usernameBlocklist': { isBlockedUsername: () => false },
+    '../settings': { getSetting: (_key, fallback) => fallback },
+    '../lib/auditLog': { AUDIT_ACTIONS: { MEMBER_JOIN: 'member_join' }, logAuditAction: () => {} },
+  });
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json());
+  app.use('/api/auth', router);
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise(resolve => server.once('listening', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const post = async (path, body, secure = true) => {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/api/auth/${path}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...(secure ? { 'X-Forwarded-Proto': 'https' } : {}) }, body: JSON.stringify(body),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+
+  assert.equal((await post('register/totp/start', { username: 'RealmCat' }, false)).status, 403);
+  const start = await post('register/totp/start', { username: 'RealmCat' });
+  assert.equal(start.status, 200);
+  assert.match(start.body.qrCode, /^data:image\/png;base64,/);
+  assert.equal(db.prepare("SELECT 1 FROM users WHERE username = 'RealmCat'").get(), undefined);
+  const uri = localTotp.provisioningUri('RealmCat', 'CatRealm Server', start.body.manualCode);
+  assert.match(decodeURIComponent(uri), /CatRealm - local:RealmCat CatRealm Server/);
+  assert.equal((await post('register/totp/confirm', { enrollmentId: start.body.enrollmentId, code: '000000' })).status, 401);
+  const code = authenticator.generate(start.body.manualCode);
+  const confirmed = await post('register/totp/confirm', { enrollmentId: start.body.enrollmentId, code });
+  assert.equal(confirmed.status, 201);
+  assert.equal(confirmed.body.recoveryCodes.length, 8);
+  const user = db.prepare("SELECT * FROM users WHERE username = 'RealmCat'").get();
+  assert.equal(user.local_auth_method, 'totp');
+  assert.notEqual(user.local_totp_secret, start.body.manualCode);
+  assert.equal((await post('login', { username: 'RealmCat', method: 'password', password: 'anything' })).status, 401);
+  assert.equal((await post('login', { username: 'RealmCat', method: 'totp', code }, false)).status, 403);
+  assert.equal((await post('login', { username: 'RealmCat', method: 'totp', code })).status, 401);
+  const recoveryCode = confirmed.body.recoveryCodes[0];
+  assert.equal((await post('login', { username: 'RealmCat', method: 'totp', code: recoveryCode })).status, 200);
+  assert.equal((await post('login', { username: 'RealmCat', method: 'totp', code: recoveryCode })).status, 401);
 });
 
 test('a new realm exchanges an audience-bound assertion with central before issuing its local token', async t => {

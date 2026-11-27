@@ -574,6 +574,51 @@ if (!userColumns.includes('account_type')) {
   db.prepare("ALTER TABLE users ADD COLUMN account_type TEXT NOT NULL DEFAULT 'local'").run();
   pteroLog('[CatRealm] Added users.account_type column');
 }
+if (!userColumns.includes('local_auth_method')) {
+  db.prepare("ALTER TABLE users ADD COLUMN local_auth_method TEXT NOT NULL DEFAULT 'password'").run();
+}
+if (!userColumns.includes('local_totp_secret')) {
+  db.prepare('ALTER TABLE users ADD COLUMN local_totp_secret TEXT').run();
+}
+if (!userColumns.includes('local_totp_last_step')) {
+  db.prepare('ALTER TABLE users ADD COLUMN local_totp_last_step INTEGER').run();
+}
+db.exec(`
+  CREATE TABLE IF NOT EXISTS local_totp_enrollments (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    secret TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS local_totp_recovery_codes (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    code_hash TEXT NOT NULL,
+    PRIMARY KEY (user_id, code_hash)
+  );
+  CREATE TABLE IF NOT EXISTS local_auth_failures (
+    username TEXT PRIMARY KEY,
+    attempts INTEGER NOT NULL,
+    window_started_at INTEGER NOT NULL
+  );
+`);
+const localTotpCount = db.prepare("SELECT COUNT(*) AS count FROM users WHERE local_auth_method = 'totp'").get().count;
+let localTotpKey = getEnvValue(['LOCAL_TOTP_ENCRYPTION_KEY']);
+const localTotpKeyHash = db.prepare("SELECT value FROM server_settings WHERE key = 'local_totp_key_hash'").get()?.value;
+if (!/^[a-f0-9]{64}$/i.test(localTotpKey)) {
+  if (localTotpCount || localTotpKeyHash) {
+    throw new Error('[CatRealm] LOCAL_TOTP_ENCRYPTION_KEY is missing while local TOTP accounts exist. Restore the original key from backup.');
+  }
+  localTotpKey = crypto.randomBytes(32).toString('hex');
+  persistEnvValue('LOCAL_TOTP_ENCRYPTION_KEY', localTotpKey);
+  pteroLog('[CatRealm] Generated LOCAL_TOTP_ENCRYPTION_KEY and saved it to the realm env file');
+}
+if (localTotpKeyHash && localTotpKeyHash !== sha256Hex(localTotpKey)) {
+  throw new Error('[CatRealm] LOCAL_TOTP_ENCRYPTION_KEY does not match the realm database.');
+}
+if (!localTotpKeyHash) {
+  db.prepare("INSERT INTO server_settings (key, value) VALUES ('local_totp_key_hash', ?)").run(sha256Hex(localTotpKey));
+}
+process.env.LOCAL_TOTP_ENCRYPTION_KEY = localTotpKey;
 if (!userColumns.includes('bio')) {
   db.prepare('ALTER TABLE users ADD COLUMN bio TEXT').run();
   pteroLog('[CatRealm] Added users.bio column');
