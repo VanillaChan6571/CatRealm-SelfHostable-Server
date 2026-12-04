@@ -17,6 +17,17 @@ verifies it with central before issuing a realm-local session.
 In Pterodactyl, set the egg's **Public Realm URL** field when the panel uses an
 internal `SERVER_URL` or a reverse proxy.
 
+Central-linked Realm sessions now have a fixed expiry that `/api/auth/me` and
+admin claims cannot extend. `CENTRAL_REALM_SHORT_SESSION` defaults to `false`,
+which keeps new sessions at seven days while installed clients are updated.
+After the mobile release with automatic Realm token re-exchange is available,
+set it to `true` to issue 30-minute sessions from fresh Central assertions.
+Existing tokens keep their original expiry, so the transition can take up to
+seven days. A revoked Central session can use an already issued Realm token
+until that expiry. A Central outage prevents new exchanges; with the short
+session flag enabled, Realm access pauses after at most 30 minutes until
+Central becomes available again.
+
 ## Multi-Realm Hosting (optional)
 
 Run several independent realms from one install — each on its own port with its own database, sharing LiveKit and the uploads/UGC folders. Set `MULTI_REALM=true` in `.env` and see [docs/MULTI_REALM.md](docs/MULTI_REALM.md).

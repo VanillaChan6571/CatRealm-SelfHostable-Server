@@ -4,6 +4,8 @@ const { loadModule, makeDatabase, getUser } = require('./helpers');
 
 function setup() {
   const db = makeDatabase();
+  db.exec('ALTER TABLE users ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0');
+  db.exec('ALTER TABLE users ADD COLUMN membership_started_at INTEGER');
   db.exec(`
     DROP TABLE threads;
     CREATE TABLE threads (id TEXT PRIMARY KEY, channel_id TEXT, parent_message_id TEXT, name TEXT, created_by TEXT,
@@ -194,6 +196,11 @@ test('opening a forum post reads only that post', () => {
   const posts = () => call('get /forum', 'alice', { query: { channelId: 'help' } }).body;
   assert.equal(posts().find((post) => post.id === first.id).unread_count, 1);
   assert.equal(posts().find((post) => post.id === second.id).unread_count, 1);
+
+  db.prepare("UPDATE users SET membership_started_at = 2 WHERE id = 'alice'").run();
+  assert.equal(posts().find((post) => post.id === first.id).unread_count, 0);
+  assert.equal(posts().find((post) => post.id === second.id).unread_count, 0);
+  db.prepare("UPDATE users SET membership_started_at = 0 WHERE id = 'alice'").run();
 
   assert.equal(call('post /:id/read', 'alice', { params: { id: first.id } }).statusCode, 200);
   assert.equal(posts().find((post) => post.id === first.id).unread_count, 0);

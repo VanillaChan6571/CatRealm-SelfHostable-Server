@@ -27,6 +27,8 @@ function loadReadStateRoute(db) {
 test('read-state flags channels with newer messages from others, per user', (t) => {
   const db = makeDatabase();
   t.after(() => db.close());
+  db.exec('ALTER TABLE users ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0');
+  db.exec('ALTER TABLE users ADD COLUMN membership_started_at INTEGER');
   db.exec('CREATE TABLE channel_prefs (user_id TEXT, channel_id TEXT, muted INTEGER DEFAULT 0, last_read_at INTEGER DEFAULT 0, PRIMARY KEY (user_id, channel_id))');
   db.exec('CREATE TABLE forum_post_reads (user_id TEXT, thread_id TEXT, last_read_at INTEGER DEFAULT 0, PRIMARY KEY (user_id, thread_id))');
   db.exec('ALTER TABLE threads ADD COLUMN parent_message_id TEXT');
@@ -39,6 +41,11 @@ test('read-state flags channels with newer messages from others, per user', (t) 
   // Bob posted at 100 and Alice never read: unread for Alice, not for Bob (it's his own message).
   assert.deepEqual(readState(getUser(db, 'alice')), { public: { lastMessageAt: 100, lastReadAt: 0, muted: false, unread: true, unreadCount: 1 } });
   assert.equal(readState(getUser(db, 'bob')).public.unread, false);
+
+  // Joining after the existing message starts the unread baseline at membership.
+  db.prepare("UPDATE users SET membership_started_at = 100 WHERE id = 'alice'").run();
+  assert.deepEqual(readState(getUser(db, 'alice')).public, { lastMessageAt: 100, lastReadAt: 100, muted: false, unread: false, unreadCount: 0 });
+  db.prepare("UPDATE users SET membership_started_at = 0 WHERE id = 'alice'").run();
 
   // Reading past it clears it; thread replies and pending scheduled messages don't bring it back.
   db.prepare("INSERT INTO channel_prefs (user_id, channel_id, last_read_at) VALUES ('alice', 'public', 150)").run();

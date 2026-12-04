@@ -13,6 +13,7 @@ const { AUDIT_ACTIONS, logAuditAction } = require('../lib/auditLog');
 const { DEFAULT_AVATAR_URL } = require('../lib/defaultAvatar');
 const QRCode = require('qrcode');
 const localTotp = require('../lib/localTotp');
+const { newCentralAuthUntil, signCentralRealmToken } = require('../lib/centralRealmSession');
 
 function validLocalUsername(username) {
   return typeof username === 'string' && /^[a-zA-Z0-9_]{4,32}$/.test(username);
@@ -24,12 +25,16 @@ function localTotpTransportSecure(req, res) {
   return false;
 }
 
+function registrationOpen() {
+  return getSetting('registration_open', process.env.REGISTRATION_OPEN !== 'false' ? 'true' : 'false') === 'true';
+}
+
 function localRegistrationOpen(res) {
   if (SERVER_MODE === 'central_only') {
     res.status(403).json({ error: 'This server uses CatRealm central accounts only. Register at catrealm.app' });
     return false;
   }
-  if (process.env.REGISTRATION_OPEN === 'false') {
+  if (!registrationOpen()) {
     res.status(403).json({ error: 'Registration is closed on this server' });
     return false;
   }
@@ -83,10 +88,10 @@ function recordLocalAuthFailure(username) {
   `).run(username.toLowerCase(), now, now - 900, now - 900);
 }
 
-function consumeInviteForRejoin(inviteCode) {
+function consumeInviteForJoin(inviteCode) {
   const code = String(inviteCode || '').trim();
   if (!/^[A-Za-z0-9_-]{4,128}$/.test(code)) {
-    return { ok: false, status: 403, error: 'A valid invite is required to rejoin this server' };
+    return { ok: false, status: 403, error: 'A valid invite is required to join this server' };
   }
 
   const invite = db.prepare('SELECT * FROM invites WHERE code = ?').get(code);
@@ -280,7 +285,7 @@ router.get('/me', authenticateToken, (req, res) => {
     : computePermissionsForUser(current.id, current.role, current.is_owner, db);
   const effectiveRole = typeof req.user?.role === 'string' ? req.user.role : current.role;
   const effectiveOwner = !!req.user?.is_owner;
-  const accountType = current.account_type === 'central' ? 'central' : 'local';
+  const accountType = req.authUser.accountType === 'central' ? 'central' : 'local';
   const tokenPayload = {
     id: current.id,
     username: current.username,
@@ -288,10 +293,9 @@ router.get('/me', authenticateToken, (req, res) => {
     is_owner: effectiveOwner ? 1 : 0,
     permissions,
   };
-  if (accountType === 'central') {
-    tokenPayload.account_type = 'central';
-  }
-  const token = jwt.sign(tokenPayload, JWT_SECRET, { expiresIn: '7d' });
+  const token = accountType === 'central'
+    ? signCentralRealmToken(tokenPayload, JWT_SECRET, req.centralAuthUntil)
+    : jwt.sign(tokenPayload, JWT_SECRET, { expiresIn: '7d' });
 
   res.json({
     token,
@@ -341,10 +345,9 @@ router.post('/claim-admin', authenticateToken, (req, res) => {
     is_owner: 1,
     permissions,
   };
-  if (req.user.accountType === 'central') {
-    tokenPayload.account_type = 'central';
-  }
-  const newToken = jwt.sign(tokenPayload, JWT_SECRET, { expiresIn: '7d' });
+  const newToken = req.user.accountType === 'central'
+    ? signCentralRealmToken(tokenPayload, JWT_SECRET, req.centralAuthUntil)
+    : jwt.sign(tokenPayload, JWT_SECRET, { expiresIn: '7d' });
 
   res.json({
     token: newToken,
@@ -428,6 +431,9 @@ router.post('/central', async (req, res) => {
   } catch (err) {
     if (axios.isAxiosError(err)) {
       pteroLog(`[CatRealm] Central auth verify failed: ${err.code || 'ERR'} ${err.message} ${err.response?.status || ''}`.trim());
+      if (err.response?.status === 401 || err.response?.status === 403) {
+        return res.status(401).json({ error: 'Central account verification failed' });
+      }
     }
     return res.status(503).json({ error: 'Could not reach CatRealm auth server' });
   }
@@ -437,21 +443,32 @@ router.post('/central', async (req, res) => {
   const welcomeEnabled = getSetting('welcome_board_enabled', '0') === '1';
 
   if (!localUser) {
-    // Check username conflict
-    const existingByName = db.prepare('SELECT id FROM users WHERE username = ? AND central_id IS NULL').get(centralUser.username);
-    const username = existingByName ? `${centralUser.username}_central` : centralUser.username;
+    // Keep invite use and membership creation atomic if a write fails.
+    const created = db.transaction(() => {
+      if (!registrationOpen()) {
+        const inviteResult = consumeInviteForJoin(inviteCode);
+        if (!inviteResult.ok) return { inviteError: inviteResult };
+      }
 
-    const id = randomUUID();
-    db.prepare('INSERT INTO users (id, username, password, role, central_id, account_type, avatar, onboarding_completed) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(id, username, '', 'member', centralUser.id, 'central', DEFAULT_AVATAR_URL || null, welcomeEnabled ? 0 : 1);
+      // Check username conflict
+      const existingByName = db.prepare('SELECT id FROM users WHERE username = ? AND central_id IS NULL').get(centralUser.username);
+      const username = existingByName ? `${centralUser.username}_central` : centralUser.username;
 
-    // Assign default role
-    const defaultRole = db.prepare('SELECT id FROM roles WHERE is_default = 1').get();
-    if (defaultRole) {
-      db.prepare('INSERT OR IGNORE INTO user_roles (user_id, role_id) VALUES (?, ?)').run(id, defaultRole.id);
+      const id = randomUUID();
+      db.prepare('INSERT INTO users (id, username, password, role, central_id, account_type, avatar, onboarding_completed) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(id, username, '', 'member', centralUser.id, 'central', DEFAULT_AVATAR_URL || null, welcomeEnabled ? 0 : 1);
+
+      // Assign default role
+      const defaultRole = db.prepare('SELECT id FROM roles WHERE is_default = 1').get();
+      if (defaultRole) {
+        db.prepare('INSERT OR IGNORE INTO user_roles (user_id, role_id) VALUES (?, ?)').run(id, defaultRole.id);
+      }
+      return { user: db.prepare('SELECT * FROM users WHERE id = ?').get(id) };
+    })();
+    if (created.inviteError) {
+      return res.status(created.inviteError.status).json({ error: created.inviteError.error });
     }
-
-    localUser = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+    localUser = created.user;
     announceMemberJoin();
     logAuditAction(AUDIT_ACTIONS.MEMBER_JOIN, localUser.id, {
       targetType: 'user',
@@ -465,11 +482,11 @@ router.post('/central', async (req, res) => {
   }
 
   if (Number(localUser.is_member ?? 1) !== 1) {
-    const inviteResult = consumeInviteForRejoin(inviteCode);
+    const inviteResult = consumeInviteForJoin(inviteCode);
     if (!inviteResult.ok) {
       return res.status(inviteResult.status).json({ error: inviteResult.error });
     }
-    db.prepare('UPDATE users SET is_member = 1, left_server = 0 WHERE id = ?').run(localUser.id);
+    db.prepare('UPDATE users SET is_member = 1, left_server = 0, membership_started_at = unixepoch() WHERE id = ?').run(localUser.id);
     if (welcomeEnabled) {
       db.prepare('UPDATE users SET onboarding_completed = 0 WHERE id = ?').run(localUser.id);
     }
@@ -524,18 +541,17 @@ router.post('/central', async (req, res) => {
   }
 
   const permissions = computePermissionsForUser(localUser.id, localUser.role, localUser.is_owner, db);
-  const localToken = jwt.sign(
+  const localToken = signCentralRealmToken(
     {
       id: localUser.id,
       username: localUser.username,
       role: localUser.role,
       is_owner: localUser.is_owner ? 1 : 0,
       permissions,
-      account_type: 'central',
       verified: centralUser.verified || false
     },
     JWT_SECRET,
-    { expiresIn: '7d' }
+    newCentralAuthUntil()
   );
 
   res.json({

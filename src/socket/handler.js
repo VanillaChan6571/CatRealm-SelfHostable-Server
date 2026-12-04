@@ -18,6 +18,7 @@ const { applyRoleViewToUser } = require('../viewAsRole');
 const { isBotToken, resolveBotToken, canUseBotCommand, resolveOptionValue } = require('../bots/core');
 const { BOT_SCOPES, botHasScope, getBotConsent } = require('../bots/scopes');
 const pteroLog = require('../logger');
+const { centralAuthUntil, disconnectCentralSocketAtExpiry } = require('../lib/centralRealmSession');
 const { encryptMessageContent, decryptMessageContent } = require('../messageCrypto');
 const { queueMessageCreatedEvent } = require('../webhooks');
 const { recordThreadActivity } = require('../threadActivity');
@@ -587,6 +588,8 @@ function setupSocketHandlers(io) {
     }
     try {
       const payload = jwt.verify(token, JWT_SECRET);
+      const authUntil = payload.account_type === 'central' ? centralAuthUntil(payload) : null;
+      if (payload.account_type === 'central' && !authUntil) return next(new Error('Central Realm authorization expired'));
       const dbUser = db.prepare('SELECT id, username, role, is_owner, is_member FROM users WHERE id = ?').get(payload.id);
       if (!dbUser) return next(new Error('Invalid token'));
       if (db.prepare('SELECT 1 FROM bans WHERE user_id = ?').get(dbUser.id)) {
@@ -595,6 +598,7 @@ function setupSocketHandlers(io) {
       if (Number(dbUser.is_member ?? 1) !== 1) return next(new Error('Removed from server'));
       const authUser = {
         ...payload,
+        ...(authUntil ? { central_auth_until: authUntil } : {}),
         id: dbUser.id,
         username: dbUser.username,
         role: dbUser.role,
@@ -615,6 +619,9 @@ function setupSocketHandlers(io) {
   io.on('connection', (socket) => {
     let user = socket.user;
     let authUser = socket.authUser || socket.user;
+    if (authUser.account_type === 'central') {
+      disconnectCentralSocketAtExpiry(socket, authUser.central_auth_until);
+    }
     // Permission changes replace socket.user; handlers must read that fresh
     // identity, including when an administrator enters/exits role preview.
     socket.use((_packet, next) => {

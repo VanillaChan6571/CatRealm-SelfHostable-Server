@@ -5,6 +5,7 @@ const { computePermissionsForUser, computePermissionKeysForUser } = require('../
 const { applyRoleViewToUser } = require('../viewAsRole');
 const { isBotToken, resolveBotToken } = require('../bots/core');
 const pteroLog = require('../logger');
+const { centralAuthUntil } = require('../lib/centralRealmSession');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'change-this-secret-in-production';
 const SERVER_MODE = process.env.SERVER_MODE || 'decentral_only'; // central_only | mixed | decentral_only
@@ -51,6 +52,8 @@ async function authenticateToken(req, res, next) {
       if (SERVER_MODE === 'decentral_only') {
         return res.status(403).json({ error: 'This server only accepts local accounts' });
       }
+      const authUntil = centralAuthUntil(payload);
+      if (!authUntil) return res.status(403).json({ error: 'Central Realm authorization expired' });
       const user = db.prepare('SELECT id, username, role, is_owner, is_member, onboarding_completed FROM users WHERE id = ?').get(payload.id);
       if (!user) return res.status(401).json({ error: 'User not found' });
       if (db.prepare('SELECT 1 FROM bans WHERE user_id = ?').get(user.id)) return res.status(403).json({ error: 'Banned from server' });
@@ -63,6 +66,7 @@ async function authenticateToken(req, res, next) {
         permission_keys: computePermissionKeysForUser(user.id, user.role, user.is_owner, db),
         accountType: 'central',
       };
+      req.centralAuthUntil = authUntil;
     } else {
       // Local/decentral account
       if (SERVER_MODE === 'central_only') {

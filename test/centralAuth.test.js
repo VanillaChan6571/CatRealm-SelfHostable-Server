@@ -185,6 +185,116 @@ test('a new realm exchanges an audience-bound assertion with central before issu
   assert.equal(verifyCalls.length, 1, 'wrong-purpose or wrong-audience tokens must not reach central');
 });
 
+test('Central Realm renewal, admin claim, and revocation respect the original verification boundary', async t => {
+  const previousFlag = process.env.CENTRAL_REALM_SHORT_SESSION;
+  delete process.env.CENTRAL_REALM_SHORT_SESSION;
+  t.after(() => {
+    if (previousFlag === undefined) delete process.env.CENTRAL_REALM_SHORT_SESSION;
+    else process.env.CENTRAL_REALM_SHORT_SESSION = previousFlag;
+  });
+  const db = makeDatabase();
+  t.after(() => db.close());
+  db.exec(`
+    ALTER TABLE users ADD COLUMN central_id TEXT;
+    ALTER TABLE users ADD COLUMN onboarding_completed INTEGER DEFAULT 1;
+    ALTER TABLE users ADD COLUMN banner TEXT;
+    ALTER TABLE users ADD COLUMN bio TEXT;
+    CREATE TABLE admin_tokens (token TEXT);
+    UPDATE users SET account_type = 'central', central_id = 'central-alice' WHERE id = 'alice';
+    INSERT INTO admin_tokens (token) VALUES ('claim-once');
+  `);
+  const secret = 'synthetic-realm-secret';
+  const realmOrigin = 'https://realm.example';
+  const assertion = jwt.sign({ type: 'realm_assertion', aud: realmOrigin, sub: 'central-alice' }, 'synthetic-central-secret');
+  let centralRevoked = false;
+  const axios = {
+    get: async () => ({ data: {
+      valid: !centralRevoked,
+      audience: realmOrigin,
+      user: { id: 'central-alice', username: 'Alice', verified: true },
+    } }),
+    isAxiosError: () => false,
+  };
+  const auth = loadModule('src/middleware/auth.js', {
+    '../db': db, '../logger': () => {},
+    '../bots/core': { isBotToken: () => false },
+  }, { process: { env: { JWT_SECRET: secret, SERVER_MODE: 'mixed' } } });
+  const router = loadModule('src/routes/auth.js', {
+    '../db': db, axios, '../middleware/auth': auth,
+    '../permissions': { computePermissionsForUser: () => 0, computePermissionKeysForUser: () => [] },
+    '../logger': () => {},
+    '../usernameBlocklist': { isBlockedUsername: () => false },
+    '../settings': { getSetting: (_key, fallback) => fallback },
+    '../lib/auditLog': { AUDIT_ACTIONS: {}, logAuditAction: () => {} },
+  }, { process: { env: {
+    AUTH_SERVER_URL: 'https://auth.catrealm.app', PUBLIC_SERVER_URL: realmOrigin,
+  } } });
+  const app = express();
+  app.use(express.json());
+  app.use('/api/auth', router);
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise(resolve => server.once('listening', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const request = async (path, { method = 'GET', token, body } = {}) => {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/api/auth/${path}`, {
+      method,
+      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+
+  const oldExchange = await request('central', { method: 'POST', body: { token: assertion } });
+  assert.equal(oldExchange.status, 200);
+  const oldPayload = jwt.verify(oldExchange.body.token, secret);
+  assert.equal(oldPayload.exp - oldPayload.iat, 7 * 24 * 60 * 60,
+    'the rollout flag defaults off for installed clients');
+
+  process.env.CENTRAL_REALM_SHORT_SESSION = 'true';
+  const exchange = await request('central', { method: 'POST', body: { token: assertion } });
+  assert.equal(exchange.status, 200);
+  const original = jwt.verify(exchange.body.token, secret);
+  assert.equal(original.exp - original.iat, 30 * 60);
+  assert.equal(original.central_auth_until, original.exp);
+
+  const me = await request('me', { token: exchange.body.token });
+  assert.equal(me.status, 200);
+  assert.equal(jwt.verify(me.body.token, secret).exp, original.exp);
+  const again = await request('me', { token: me.body.token });
+  assert.equal(again.status, 200);
+  assert.equal(jwt.verify(again.body.token, secret).exp, original.exp);
+
+  const claim = await request('claim-admin', {
+    method: 'POST', token: again.body.token, body: { token: 'claim-once' },
+  });
+  assert.equal(claim.status, 200);
+  assert.equal(jwt.verify(claim.body.token, secret).exp, original.exp);
+
+  const now = Math.floor(Date.now() / 1000);
+  const legacyToken = jwt.sign({ id: 'alice', account_type: 'central', iat: now, exp: now + 600 }, secret);
+  const legacyRenewal = await request('me', { token: legacyToken });
+  assert.equal(legacyRenewal.status, 200);
+  const legacyPayload = jwt.verify(legacyRenewal.body.token, secret);
+  assert.equal(legacyPayload.exp, now + 600, 'legacy /me renewal keeps its original expiry');
+  assert.equal(legacyPayload.central_auth_until, now + 600);
+
+  centralRevoked = true;
+  assert.equal((await request('central', { method: 'POST', body: { token: assertion } })).status, 401,
+    'fresh verification cannot exchange a revoked Central assertion');
+  assert.equal((await request('me', { token: claim.body.token })).status, 200,
+    'an already issued Realm token retains its bounded residual window');
+  const expired = jwt.sign({ id: 'alice', account_type: 'central', iat: now - 700,
+    central_auth_until: now - 100, exp: now - 100 }, secret);
+  assert.equal((await request('me', { token: expired })).status, 403);
+
+  const localToken = jwt.sign({ id: 'bob', iat: now, exp: now + 600 }, secret);
+  const localRenewal = await request('me', { token: localToken });
+  assert.equal(localRenewal.status, 200);
+  assert.ok(jwt.verify(localRenewal.body.token, secret).exp >= now + 7 * 24 * 60 * 60 - 1,
+    'local account renewal remains at seven days');
+});
+
 test('an HTTP realm accepts Central assertions only for its verified gateway binding', async t => {
   const db = makeDatabase();
   t.after(() => db.close());

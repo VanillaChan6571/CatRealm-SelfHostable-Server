@@ -113,6 +113,8 @@ router.get('/forum', (req, res) => {
   `);
   const channelReadAt = db.prepare('SELECT last_read_at FROM channel_prefs WHERE user_id = ? AND channel_id = ?')
     .get(req.user.id, channelId)?.last_read_at ?? 0;
+  const member = db.prepare('SELECT COALESCE(membership_started_at, created_at) AS started_at FROM users WHERE id = ?').get(req.user.id);
+  const unreadBaseline = Math.max(channelReadAt, member?.started_at ?? 0);
 
   const result = rows.map((r) => {
     const [decrypted] = decryptMessageRows([{ content: r.preview_content }]);
@@ -124,7 +126,7 @@ router.get('/forum', (req, res) => {
     return {
       ...rest,
       unread_count: unreadCount.get(channelId, r.parent_message_id, r.id, req.user.id,
-        Math.max(channelReadAt, r.post_last_read_at)).count,
+        Math.max(unreadBaseline, r.post_last_read_at)).count,
       preview_content: (decrypted?.content ?? r.preview_content ?? '').slice(0, 1000),
       body_attachments,
     };

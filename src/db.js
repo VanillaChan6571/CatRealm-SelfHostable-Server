@@ -570,6 +570,10 @@ if (!userColumns.includes('is_member')) {
   db.prepare('ALTER TABLE users ADD COLUMN is_member INTEGER NOT NULL DEFAULT 1').run();
   pteroLog('[CatRealm] Added users.is_member column');
 }
+if (!userColumns.includes('membership_started_at')) {
+  db.prepare('ALTER TABLE users ADD COLUMN membership_started_at INTEGER').run();
+  db.prepare('UPDATE users SET membership_started_at = created_at WHERE membership_started_at IS NULL').run();
+}
 if (!userColumns.includes('account_type')) {
   db.prepare("ALTER TABLE users ADD COLUMN account_type TEXT NOT NULL DEFAULT 'local'").run();
   pteroLog('[CatRealm] Added users.account_type column');

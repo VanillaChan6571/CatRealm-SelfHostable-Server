@@ -101,6 +101,8 @@ router.get('/', (req, res) => {
 // don't count either, except in forum channels, where replies to posts are the channel's activity.
 router.get('/read-state', (req, res) => {
   const channels = visibleChannelListForUser(req.user, db.prepare('SELECT * FROM channels').all());
+  const member = db.prepare('SELECT COALESCE(membership_started_at, created_at) AS started_at FROM users WHERE id = ?').get(req.user.id);
+  const membershipStartedAt = member?.started_at ?? 0;
   const latestStmt = db.prepare(`
     SELECT created_at, user_id FROM messages
     WHERE channel_id = ? AND (thread_id IS NULL OR ? = 1) AND scheduled_at IS NULL AND message_type != 'system'
@@ -135,7 +137,7 @@ router.get('/read-state', (req, res) => {
     const countReplies = channel.type === 'forum' ? 1 : 0;
     const latest = latestStmt.get(channel.id, countReplies);
     const pref = prefs.get(channel.id);
-    const lastReadAt = pref?.last_read_at ?? 0;
+    const lastReadAt = Math.max(pref?.last_read_at ?? 0, membershipStartedAt);
     // A forum can contain several posts with independent read positions.
     const forumUnreadCount = channel.type === 'forum'
       ? forumPosts.all(req.user.id, channel.id).reduce((sum, post) => sum + forumUnread.get(
