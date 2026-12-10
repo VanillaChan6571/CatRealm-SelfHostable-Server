@@ -130,6 +130,14 @@ function isChannelBackgroundImage(file) {
 
 async function generateChatThumbnail(file) {
   if (!sharp || !file?.path || !THUMBNAIL_IMAGE_MIME_TYPES.has(file.mimetype)) return null;
+  // A thumbnail is one still frame: animated GIF/WebP/AVIF keep only the
+  // original, or "Enable Image Thumbnailing" shows them frozen.
+  try {
+    const { pages } = await sharp(file.path, { animated: true }).metadata();
+    if ((pages ?? 1) > 1) return null;
+  } catch {
+    return null;
+  }
   const base = path.basename(file.filename, path.extname(file.filename));
   const thumbFilename = `${base}.webp`;
   const thumbPath = path.join(UGC_THUMBS_DIR, thumbFilename);

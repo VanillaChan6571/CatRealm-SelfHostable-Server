@@ -3,7 +3,7 @@ const { randomUUID } = require('crypto');
 const path = require('path');
 const fs = require('fs');
 const db = require('../db');
-const { JWT_SECRET } = require('../middleware/auth');
+const { JWT_SECRET, SERVER_MODE } = require('../middleware/auth');
 const {
   PERMISSIONS,
   ALL_PERMISSIONS,
@@ -588,10 +588,29 @@ function setupSocketHandlers(io) {
     }
     try {
       const payload = jwt.verify(token, JWT_SECRET);
+      if (payload.type === 'central' || payload.type === 'realm_assertion') {
+        return next(new Error('Exchange a scoped Realm assertion first'));
+      }
       const authUntil = payload.account_type === 'central' ? centralAuthUntil(payload) : null;
       if (payload.account_type === 'central' && !authUntil) return next(new Error('Central Realm authorization expired'));
-      const dbUser = db.prepare('SELECT id, username, role, is_owner, is_member FROM users WHERE id = ?').get(payload.id);
-      if (!dbUser) return next(new Error('Invalid token'));
+      const row = db.prepare('SELECT * FROM users WHERE id = ?').get(payload.id);
+      if (!row) return next(new Error('Invalid token'));
+      if (payload.account_type !== 'central') {
+        const localFallback = payload.local_fallback === true;
+        const enrolledForFallback = !!row.central_id && row.account_type === 'central'
+          && ((row.local_auth_method === 'password' && !!row.password)
+            || (row.local_auth_method === 'totp' && !!row.local_totp_secret));
+        if ((localFallback && !enrolledForFallback)
+          || (!localFallback && row.account_type === 'central')
+          || (SERVER_MODE === 'central_only' && !localFallback)
+          || Number(payload.local_auth_version ?? 0) !== Number(row.local_auth_version ?? 0)) {
+          return next(new Error('Local Realm session expired'));
+        }
+      }
+      const dbUser = {
+        id: row.id, username: row.username, role: row.role,
+        is_owner: row.is_owner, is_member: row.is_member,
+      };
       if (db.prepare('SELECT 1 FROM bans WHERE user_id = ?').get(dbUser.id)) {
         return next(new Error('Banned from server'));
       }

@@ -101,7 +101,7 @@ test('a valid invite creates one Central member of a closed realm', async t => {
   assert.equal((await post('central', { token: assertion })).status, 200, 'existing member can sign in without another invite');
 });
 
-test('a failed Central member insert does not consume the invite', async t => {
+test('a conflicting Central username does not consume the invite', async t => {
   const { db, post, realmOrigin } = await startAuthServer(t, {
     mode: 'mixed', envRegistrationOpen: 'false',
     centralUser: { id: 'second-central-id', username: 'CentralCat', verified: true },
@@ -111,7 +111,7 @@ test('a failed Central member insert does not consume the invite', async t => {
   db.prepare('INSERT INTO users (id, username, central_id) VALUES (?, ?, ?)').run('existing-central', 'CentralCat', 'first-central-id');
   const assertion = jwt.sign({ type: 'realm_assertion', aud: realmOrigin, sub: 'second-central-id' }, 'synthetic-central-secret');
   const result = await post('central', { token: assertion, inviteCode: 'WELCOME2' });
-  assert.equal(result.status, 500);
+  assert.equal(result.status, 409);
   assert.equal(db.prepare('SELECT current_uses FROM invites WHERE code = ?').get('WELCOME2').current_uses, 0);
   assert.equal(db.prepare('SELECT 1 FROM users WHERE central_id = ?').get('second-central-id'), undefined);
 });

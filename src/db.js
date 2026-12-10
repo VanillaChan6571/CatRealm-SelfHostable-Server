@@ -587,6 +587,9 @@ if (!userColumns.includes('local_totp_secret')) {
 if (!userColumns.includes('local_totp_last_step')) {
   db.prepare('ALTER TABLE users ADD COLUMN local_totp_last_step INTEGER').run();
 }
+if (!userColumns.includes('local_auth_version')) {
+  db.prepare('ALTER TABLE users ADD COLUMN local_auth_version INTEGER NOT NULL DEFAULT 0').run();
+}
 db.exec(`
   CREATE TABLE IF NOT EXISTS local_totp_enrollments (
     id TEXT PRIMARY KEY,
@@ -604,6 +607,23 @@ db.exec(`
     attempts INTEGER NOT NULL,
     window_started_at INTEGER NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS account_claim_totp_enrollments (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    secret TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_account_claim_totp_enrollments_user
+    ON account_claim_totp_enrollments(user_id);
+  CREATE TABLE IF NOT EXISTS local_username_renames (
+    central_id TEXT NOT NULL,
+    local_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    original_username TEXT NOT NULL COLLATE NOCASE,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    PRIMARY KEY (central_id, local_user_id, original_username)
+  );
+  CREATE INDEX IF NOT EXISTS idx_local_username_renames_original
+    ON local_username_renames(original_username);
 `);
 const localTotpCount = db.prepare("SELECT COUNT(*) AS count FROM users WHERE local_auth_method = 'totp'").get().count;
 let localTotpKey = getEnvValue(['LOCAL_TOTP_ENCRYPTION_KEY']);

@@ -69,11 +69,24 @@ async function authenticateToken(req, res, next) {
       req.centralAuthUntil = authUntil;
     } else {
       // Local/decentral account
-      if (SERVER_MODE === 'central_only') {
-        return res.status(403).json({ error: 'This server only accepts CatRealm central accounts' });
+      const row = db.prepare('SELECT * FROM users WHERE id = ?').get(payload.id);
+      if (!row) return res.status(401).json({ error: 'User not found' });
+      const localFallback = payload.local_fallback === true;
+      const enrolledForFallback = !!row.central_id && row.account_type === 'central'
+        && ((row.local_auth_method === 'password' && !!row.password)
+          || (row.local_auth_method === 'totp' && !!row.local_totp_secret));
+      if ((localFallback && !enrolledForFallback) || (!localFallback && row.account_type === 'central')
+        || (SERVER_MODE === 'central_only' && !localFallback)) {
+        return res.status(403).json({ error: 'This Realm account does not accept local sign-in' });
       }
-      const user = db.prepare('SELECT id, username, role, is_owner, is_member, onboarding_completed FROM users WHERE id = ?').get(payload.id);
-      if (!user) return res.status(401).json({ error: 'User not found' });
+      const localAuthVersion = Number(row.local_auth_version ?? 0);
+      if (Number(payload.local_auth_version ?? 0) !== localAuthVersion) {
+        return res.status(401).json({ error: 'Local session expired. Sign in again.' });
+      }
+      const user = {
+        id: row.id, username: row.username, role: row.role, is_owner: row.is_owner,
+        is_member: row.is_member, onboarding_completed: row.onboarding_completed,
+      };
       if (db.prepare('SELECT 1 FROM bans WHERE user_id = ?').get(user.id)) return res.status(403).json({ error: 'Banned from server' });
       if (Number(user.is_member ?? 1) !== 1) return res.status(403).json({ error: 'Removed from server' });
       const permissions = computePermissionsForUser(user.id, user.role, user.is_owner, db);
@@ -84,6 +97,8 @@ async function authenticateToken(req, res, next) {
         permissions,
         permission_keys: computePermissionKeysForUser(user.id, user.role, user.is_owner, db),
         accountType: 'local',
+        localAuthVersion,
+        localFallback,
       };
     }
 
