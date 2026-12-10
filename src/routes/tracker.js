@@ -91,14 +91,52 @@ const shared = items.installSharedRoutes(router, {
 }, { db, emit: emitToChannel, audit: logAuditAction });
 const { handle, loadChannel, loadItem, require_, emitItem, createItem } = shared;
 
+const DEFAULT_BADGE_STATES = ['open'];
+
+function parseBadgeStates(value) {
+  if (!value) return DEFAULT_BADGE_STATES;
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed.filter((state) => STATES.has(state)) : DEFAULT_BADGE_STATES;
+  } catch {
+    return DEFAULT_BADGE_STATES;
+  }
+}
+
+// Which issue states the sidebar badge counts; an empty list hides the badge.
+function badgeStatesInput(value) {
+  if (!Array.isArray(value) || value.some((state) => typeof state !== 'string' || !STATES.has(state))) {
+    throw new items.InputError('badgeStates must be a list of open, in_progress, blocked or closed');
+  }
+  return [...new Set(value)];
+}
+
 function trackerSettings(channelId) {
-  const row = db.prepare('SELECT title, background FROM tracker_settings WHERE channel_id = ?').get(channelId);
+  const row = db.prepare('SELECT title, background, badge_states FROM tracker_settings WHERE channel_id = ?').get(channelId);
   let background = null;
   if (row?.background) {
     try { background = JSON.parse(row.background); } catch { background = null; }
   }
-  return { title: row?.title ?? null, background };
+  return { title: row?.title ?? null, background, badgeStates: parseBadgeStates(row?.badge_states) };
 }
+
+function badgeCount(channelId, states) {
+  if (!states.length) return 0;
+  const placeholders = states.map(() => '?').join(',');
+  return db.prepare(`SELECT COUNT(*) AS c FROM channel_items WHERE channel_id = ? AND kind = 'issue' AND state IN (${placeholders})`)
+    .get(channelId, ...states).c;
+}
+
+// GET /api/tracker/badge-counts — { [channelId]: count } for every tracker the
+// caller can read, counting the issue states each tracker's settings choose.
+router.get('/badge-counts', (req, res) => {
+  const counts = {};
+  for (const { id } of db.prepare("SELECT id FROM channels WHERE type = 'tracker'").all()) {
+    if (!hasChannelPermission(req.user, id, 'VIEW_CHANNELS', db) || !hasChannelPermission(req.user, id, 'READ_CHAT_HISTORY', db)) continue;
+    counts[id] = badgeCount(id, trackerSettings(id).badgeStates);
+  }
+  res.json(counts);
+});
 
 router.get('/:channelId/settings', loadChannel, (req, res) => {
   res.json(trackerSettings(req.channel.id));
@@ -110,10 +148,12 @@ router.patch('/:channelId/settings', loadChannel, require_(perms.manage), handle
   const title = body.title === undefined ? current.title
     : body.title === null ? null : items.text(body.title, 100, 'Tracker title', { required: false }) || null;
   const background = body.background === undefined ? current.background : backgroundInput(body.background);
+  const badgeStates = body.badgeStates === undefined ? current.badgeStates : badgeStatesInput(body.badgeStates);
   db.prepare(`
-    INSERT INTO tracker_settings (channel_id, title, background) VALUES (?, ?, ?)
-    ON CONFLICT(channel_id) DO UPDATE SET title = excluded.title, background = excluded.background
-  `).run(req.channel.id, title, background ? JSON.stringify(background) : null);
+    INSERT INTO tracker_settings (channel_id, title, background, badge_states) VALUES (?, ?, ?, ?)
+    ON CONFLICT(channel_id) DO UPDATE SET title = excluded.title, background = excluded.background,
+      badge_states = excluded.badge_states
+  `).run(req.channel.id, title, background ? JSON.stringify(background) : null, JSON.stringify(badgeStates));
   const settings = trackerSettings(req.channel.id);
   emitToChannel(req.channel.id, 'tracker:settings-updated', { channelId: req.channel.id, settings });
   res.json(settings);

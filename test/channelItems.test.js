@@ -7,6 +7,7 @@ const path = require('path');
 const express = require('express');
 const { loadModule } = require('./helpers');
 const permissionModel = require('../src/permissionModel');
+const { hasChannelPermission } = require('../src/permissions');
 const channelItems = require('../src/channelItems');
 
 const attachmentDir = fs.mkdtempSync(path.join(os.tmpdir(), 'catrealm-tracker-attachments-'));
@@ -88,7 +89,7 @@ test('tracker: managers set a synced or custom title and background', () => {
   const { call, events } = setup();
   const at = { channelId: 'bugs' };
   const route = '/:channelId/settings';
-  assert.deepEqual(JSON.parse(JSON.stringify(call('tracker', 'get', route, 'alice', at).body)), { title: null, background: null });
+  assert.deepEqual(JSON.parse(JSON.stringify(call('tracker', 'get', route, 'alice', at).body)), { title: null, background: null, badgeStates: ['open'] });
   assert.equal(call('tracker', 'patch', route, 'alice', at, { title: 'Changed' }).statusCode, 403);
   assert.equal(call('tracker', 'patch', route, 'bob', at, { background: { kind: 'pattern', colors: ['#112233'], pattern: 'mesh', scene: 'bad' } }).statusCode, 400);
   assert.equal(call('tracker', 'patch', route, 'bob', at, { background: { kind: 'image', image: '/ugc/images/bg.png', positionX: 150 } }).statusCode, 400);
@@ -100,6 +101,7 @@ test('tracker: managers set a synced or custom title and background', () => {
   assert.deepEqual(JSON.parse(JSON.stringify(saved)), {
     title: 'Bug queue',
     background: { kind: 'pattern', colors: ['#9bf00b', '#107c10'], pattern: 'mesh', animated: true, scene: 'rings' },
+    badgeStates: ['open'],
   });
   assert.equal(events.at(-1).event, 'tracker:settings-updated');
   assert.equal(call('tracker', 'get', '/:channelId/issues', 'alice', at).body.settings.title, 'Bug queue');
@@ -112,7 +114,49 @@ test('tracker: managers set a synced or custom title and background', () => {
   }).body.background;
   assert.deepEqual(JSON.parse(JSON.stringify(stretched)), { kind: 'image', image: '/ugc/images/bg.png', stretch: true });
   const synced = call('tracker', 'patch', route, 'bob', at, { title: null, background: null }).body;
-  assert.deepEqual(JSON.parse(JSON.stringify(synced)), { title: null, background: null });
+  assert.deepEqual(JSON.parse(JSON.stringify(synced)), { title: null, background: null, badgeStates: ['open'] });
+});
+
+test('tracker: sidebar badge counts the configured issue states for trackers you can read', () => {
+  const { call, db } = setup();
+  const at = { channelId: 'bugs' };
+  const issues = '/:channelId/issues';
+  for (const title of ['One', 'Two', 'Three', 'Four']) call('tracker', 'post', issues, 'alice', at, { title });
+  call('tracker', 'patch', '/:channelId/issues/:itemId', 'bob', { ...at, itemId: '2' }, { state: 'in_progress' });
+  call('tracker', 'patch', '/:channelId/issues/:itemId', 'bob', { ...at, itemId: '3' }, { state: 'closed' });
+  const counts = (userId) => JSON.parse(JSON.stringify(call('tracker', 'get', '/badge-counts', userId, {}).body));
+
+  // Default: only 'open' issues count.
+  assert.deepEqual(counts('alice'), { bugs: 2 });
+  // Someone who cannot read the tracker gets no entry for it.
+  assert.deepEqual(counts('hidden'), {});
+
+  const route = '/:channelId/settings';
+  assert.equal(call('tracker', 'patch', route, 'alice', at, { badgeStates: ['open'] }).statusCode, 403);
+  assert.equal(call('tracker', 'patch', route, 'bob', at, { badgeStates: ['open', 'nope'] }).statusCode, 400);
+  assert.equal(call('tracker', 'patch', route, 'bob', at, { badgeStates: 'open' }).statusCode, 400);
+  const saved = call('tracker', 'patch', route, 'bob', at, { badgeStates: ['open', 'in_progress', 'open'] }).body;
+  assert.deepEqual(JSON.parse(JSON.stringify(saved.badgeStates)), ['open', 'in_progress']);
+  assert.deepEqual(counts('alice'), { bugs: 3 });
+  // Other settings keep the chosen states, and an empty list hides the badge.
+  call('tracker', 'patch', route, 'bob', at, { title: 'Bugs' });
+  assert.deepEqual(counts('alice'), { bugs: 3 });
+  call('tracker', 'patch', route, 'bob', at, { badgeStates: [] });
+  assert.deepEqual(counts('alice'), { bugs: 0 });
+  assert.equal(db.prepare("SELECT COUNT(*) AS c FROM channel_items WHERE channel_id = 'bugs'").get().c, 4);
+});
+
+test('tracker: badge counts omit a visible tracker when read history is denied', () => {
+  const { call, db, userFor } = setup();
+  const counts = () => JSON.parse(JSON.stringify(call('tracker', 'get', '/badge-counts', 'alice', {}).body));
+  call('tracker', 'post', '/:channelId/issues', 'alice', { channelId: 'bugs' }, { title: 'Private issue' });
+  assert.deepEqual(counts(), { bugs: 1 });
+
+  db.prepare("INSERT INTO channel_permission_overwrites (id, channel_id, target_type, target_id) VALUES ('deny-history', 'bugs', 'user', 'alice')").run();
+  permissionModel.writeOverwriteKeys(db, 'channel', 'deny-history', [], ['READ_CHAT_HISTORY']);
+  assert.equal(hasChannelPermission(userFor('alice'), 'bugs', 'VIEW_CHANNELS', db), true);
+  assert.equal(hasChannelPermission(userFor('alice'), 'bugs', 'READ_CHAT_HISTORY', db), false);
+  assert.deepEqual(counts(), {});
 });
 
 test('tracker: numbering, filters, state changes and permissions', () => {

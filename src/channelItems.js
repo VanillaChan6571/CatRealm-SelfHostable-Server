@@ -156,6 +156,9 @@ function migrate(db) {
       background TEXT
     );
   `);
+  // Issue states counted in the tracker's sidebar badge (JSON array; NULL = ["open"]).
+  const trackerSettingsColumns = db.prepare('PRAGMA table_info(tracker_settings)').all().map((column) => column.name);
+  if (!trackerSettingsColumns.includes('badge_states')) db.exec('ALTER TABLE tracker_settings ADD COLUMN badge_states TEXT');
   // Roles that may see a staff-only list in addition to board managers.
   db.exec(`
     CREATE TABLE IF NOT EXISTS board_list_roles (
