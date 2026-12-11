@@ -3,12 +3,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const pteroLog = require('./logger');
 
-let sharp = null;
-try {
-  sharp = require('sharp');
-} catch (_err) {
-  sharp = null;
-}
+const sharp = require('./lib/sharp');
 
 function isTruthy(value, fallback = false) {
   if (value === undefined || value === null || value === '') return fallback;

@@ -1,12 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 
-let sharp = null;
-try {
-  sharp = require('sharp');
-} catch {
-  sharp = null;
-}
+const sharp = require('./sharp');
 
 // Avatars are drawn at 18-128 px, but every client decodes the file at its full
 // pixel size: a 1340x1356 upload costs ~7 MB of memory per viewer for a 32 px

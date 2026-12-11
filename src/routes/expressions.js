@@ -8,10 +8,7 @@ const { authenticateToken } = require('../middleware/auth');
 const { PERMISSIONS, hasPermission } = require('../permissions');
 const { getSetting } = require('../settings');
 const { AUDIT_ACTIONS, logAuditAction } = require('../lib/auditLog');
-let sharp = null;
-try {
-  sharp = require('sharp');
-} catch {}
+const sharp = require('../lib/sharp');
 
 const UGC_EXPRESSIONS_DIR = process.env.UGC_EXPRESSIONS_DIR || path.join(__dirname, '../../data/ugc/expressions');
 const EXPRESSION_TYPES = ['emotes', 'anim-emotes', 'stickers', 'anim-stickers'];

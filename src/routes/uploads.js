@@ -19,12 +19,7 @@ const {
   enqueueChatVideoCompression,
 } = require('../mediaCompression');
 
-let sharp = null;
-try {
-  sharp = require('sharp');
-} catch (_err) {
-  sharp = null;
-}
+const sharp = require('../lib/sharp');
 
 const UGC_IMAGES_DIR = process.env.UGC_IMAGES_DIR || path.join(__dirname, '../../data/ugc/images');
 if (!fs.existsSync(UGC_IMAGES_DIR)) fs.mkdirSync(UGC_IMAGES_DIR, { recursive: true });

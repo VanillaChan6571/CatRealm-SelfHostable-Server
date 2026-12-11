@@ -18,6 +18,7 @@ try {
   if (error.code !== 'ENOENT') throw error;
 }
 const pteroLog = require('./logger');
+const memoryReport = require('./lib/memoryReport');
 const { getDiagnosticHelpText, runDiagnosticCommand } = require('./diagnosticCommands');
 const { startBundledLiveKit, applySharedLiveKitClientEnv } = require('./livekitRuntime');
 const { attachLiveKitUpgradeProxy, createLiveKitHttpProxy, createLiveKitIngressHttpProxy } = require('./livekitProxy');
@@ -719,6 +720,10 @@ async function start() {
   setupSocketHandlers(io);
   startWebhookWorker();
   startAuditLogPruner();
+  // Child realms share this container; the parent's line already counts them under "others".
+  if (!IS_REALM_CHILD) {
+    pteroLog(`[CatRealm][Memory] ${memoryReport.startMemoryReport()} (every 5 min in data/logs/memory.log)`);
+  }
 
   if (!IS_REALM_CHILD && !updateRuntime.checkerDisabled && shouldAutoUpdate()) {
     const checkerMs = updateConfig().checkerMs;
