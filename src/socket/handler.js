@@ -32,6 +32,7 @@ const {
   getSelfHostMediaContexts,
 } = require('../routes/media');
 const { getMediaCapability } = require('../lib/mediaConfig');
+const { normalizeSendNonce, lookupSentNonce, rememberSentNonce } = require('../lib/sendNonceCache');
 const { assignVoiceRegion, markVoiceOccupied, markVoiceEmpty, switchOccupiedVoiceRegion, trackRegionSwitch, reportRegionSwitchResult, clearRegionSwitch, getVoiceRegionSession } = require('../lib/voiceRegionState');
 const COMPACT_EXTERNAL_TOKEN_REGEX = /:(https?:\/\/[^\s:]+(?::\d{1,5})?):(?:(sticker):)?([a-z0-9_-]{1,64})(?::([a-z0-9_-]{3,128}))?:/gi;
 const COMPACT_OWNER_TOKEN_REGEX = /:(?:(sticker):)?[a-z0-9_-]{1,64}:[a-z0-9_-]{3,128}:/gi;
@@ -1555,6 +1556,15 @@ function setupSocketHandlers(io) {
       const reply = (payload) => { if (typeof ack === 'function') ack(payload); };
       const fail = (error) => { socket.emit('error', error); reply({ status: socketErrorStatus(error), error }); };
       touchActivity(user.id);
+      // A retry of a send we already stored (its ack was lost to lag): answer with
+      // the original instead of posting it twice. The handler is synchronous, so a
+      // nonce is always recorded before the next event for it can be handled.
+      const sendNonce = normalizeSendNonce(client_nonce);
+      const priorSend = sendNonce ? lookupSentNonce(user.id, sendNonce) : null;
+      if (priorSend) {
+        if (priorSend.message) socket.emit('message:new', priorSend.message);
+        return reply({ status: 'ok', messageId: priorSend.messageId, scheduled: priorSend.scheduled, duplicate: true });
+      }
       if (user.is_bot && !botEventAllowed(user.id)) {
         return fail('Bot rate limit exceeded — slow down');
       }
@@ -1786,10 +1796,13 @@ function setupSocketHandlers(io) {
         voice_expires_at: normalizedVoiceExpiresAt,
         // Echo the sender's idempotency token so their client can reconcile the
         // optimistic ("ghost") message it rendered locally. Not persisted.
-        client_nonce: (typeof client_nonce === 'string' && client_nonce.length > 0 && client_nonce.length <= 64)
-          ? client_nonce
-          : null,
+        client_nonce: sendNonce,
       };
+      rememberSentNonce(user.id, sendNonce, {
+        messageId: id,
+        scheduled: !!normalizedScheduledAt,
+        message: normalizedScheduledAt ? null : message,
+      });
 
       if (normalizedScheduledAt) {
         socket.emit('message:scheduled', { ...message, scheduled_at: normalizedScheduledAt });
@@ -2405,8 +2418,9 @@ function refreshAllOnlineRoleMetadata() {
 
   ioInstance.emit('presence:update', buildOnlineList());
 }
-// Broadcast channel list changes to all connected clients
-function broadcastChannelUpdate() {
+// Broadcast channel list changes to all connected clients. Pass { userId } to
+// refresh only that user's sockets, e.g. after their NSFW preference changed.
+function broadcastChannelUpdate({ userId } = {}) {
   if (!ioInstance) return;
   const allChannels = db.prepare('SELECT * FROM channels ORDER BY position').all();
   const categories = db.prepare('SELECT * FROM categories ORDER BY position').all();
@@ -2414,6 +2428,7 @@ function broadcastChannelUpdate() {
   // Send filtered channel list to each user based on their preferences
   for (const [, socket] of ioInstance.sockets.sockets) {
     if (!socket.user) continue;
+    if (userId && socket.user.id !== userId) continue;
 
     const userChannels = filterChannelsForUser(socket.user, allChannels);
     socket.emit('channel:list', userChannels);

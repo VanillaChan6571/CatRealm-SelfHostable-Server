@@ -9,7 +9,9 @@ const { decryptMessageContent } = require('../src/messageCrypto');
 const { loadModule, makeDatabase, getUser, makeSocketHarness } = require('./helpers');
 
 test('upload deletion rejects traversal, escaped paths, and symlinks outside uploads', (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'catrealm-files-test-'));
+  // realpath: on macOS os.tmpdir() is under /var, a link to /private/var, and
+  // resolveUploadForDeletion returns the real path.
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'catrealm-files-test-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const uploads = path.join(root, 'uploads');
   fs.mkdirSync(path.join(uploads, 'thumbs'), { recursive: true });

@@ -4,7 +4,7 @@ const fs = require('fs');
 const multer = require('multer');
 const db = require('../db');
 const { SERVER_MODE } = require('../middleware/auth');
-const { updateOnlineUserAvatar, updateOnlineUserStatus, updateOnlineUserDisplayName, updateOnlineUserActivity, updateOnlineUserCustomStatus } = require('../socket/handler');
+const { updateOnlineUserAvatar, updateOnlineUserStatus, updateOnlineUserDisplayName, updateOnlineUserActivity, updateOnlineUserCustomStatus, broadcastChannelUpdate } = require('../socket/handler');
 const { getSetting } = require('../settings');
 const { AUDIT_ACTIONS, logAuditAction } = require('../lib/auditLog');
 const { BOT_SCOPES, botHasScope } = require('../bots/scopes');
@@ -641,6 +641,10 @@ router.put('/content-social-preferences', (req, res) => {
     ON CONFLICT(user_id)
     DO UPDATE SET preferences = excluded.preferences
   `).run(req.user.id, JSON.stringify(preferences));
+
+  // NSFW channel visibility and channel rooms are worked out per socket. Without
+  // this, an open connection keeps the old list and rooms until it reconnects.
+  broadcastChannelUpdate({ userId: req.user.id });
 
   res.json(preferences);
 });
