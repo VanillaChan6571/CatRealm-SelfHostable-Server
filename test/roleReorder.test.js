@@ -26,10 +26,10 @@ function setup() {
     '../theaterYouTubeCookies': {},
     '../webhooks': {},
     '../lib/theaterUploadLimits': {},
-    '../lib/auditLog': { AUDIT_ACTIONS: { ROLE_UPDATE: 'ROLE_UPDATE' }, logAuditAction: (...a) => audits.push(a), diffFields: () => null },
+    '../lib/auditLog': { AUDIT_ACTIONS: { ROLE_UPDATE: 'ROLE_UPDATE', ROLE_DELETE: 'ROLE_DELETE' }, logAuditAction: (...a) => audits.push(a), diffFields: () => null },
   });
-  const call = (path, user, body, params = {}) => {
-    const layer = router.stack.find((l) => l.route?.path === path && l.route.methods.put);
+  const call = (path, user, body, params = {}, method = 'put') => {
+    const layer = router.stack.find((l) => l.route?.path === path && l.route.methods[method]);
     const handlers = layer.route.stack.map((s) => s.handle);
     const res = { statusCode: 200, body: undefined, status(c) { this.statusCode = c; return this; }, json(b) { this.body = b; return this; } };
     const req = { params, body, user };
@@ -84,6 +84,20 @@ test('role managers cannot grant Administrator to a lower role', () => {
   const res = call('/roles/:id', mod, { permissions: PERMISSIONS.ADMINISTRATOR }, { id: 'rebel' });
   assert.equal(res.statusCode, 403);
   assert.equal(db.prepare('SELECT permissions FROM roles WHERE id = ?').get('rebel').permissions, 0);
+});
+
+test('role managers cannot delete an equal or higher role', () => {
+  const { call, db, audits } = setup();
+  const remove = (user, id) => call('/roles/:id', user, {}, { id }, 'delete');
+  assert.equal(remove(mod, 'admin').statusCode, 403);
+  assert.equal(remove(mod, 'mod').statusCode, 403);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM roles').get().n, 4);
+  assert.equal(audits.length, 0);
+  assert.equal(remove(mod, 'rebel').statusCode, 200);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM roles WHERE id = ?').get('rebel').n, 0);
+  assert.equal(audits.length, 1);
+  assert.equal(audits[0][0], 'ROLE_DELETE');
+  assert.equal(remove(owner, 'admin').statusCode, 200);
 });
 
 test('role categories reorder', () => {

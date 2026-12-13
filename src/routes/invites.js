@@ -5,6 +5,8 @@ const { authenticateToken } = require('../middleware/auth');
 const { hasPermission, PERMISSIONS } = require('../permissions');
 const { getSetting, setSetting } = require('../settings');
 const { AUDIT_ACTIONS, logAuditAction } = require('../lib/auditLog');
+const { getPublicRealmIdentity } = require('../lib/realmIdentity');
+const { signedRegistryHeaders } = require('../lib/centralRegistryClient');
 const crypto = require('crypto');
 const https = require('https');
 const http = require('http');
@@ -266,7 +268,7 @@ async function registerInviteWithAuth(inviteData) {
   const serverBanner = db.prepare('SELECT value FROM server_settings WHERE key = ?').get('server_banner')?.value || null;
   const memberCount = db.prepare('SELECT COUNT(*) as c FROM users').get().c;
 
-  const payload = JSON.stringify({
+  const body = {
     code: inviteData.code,
     serverUrl,
     serverName,
@@ -278,7 +280,8 @@ async function registerInviteWithAuth(inviteData) {
     creatorId: inviteData.creatorId,
     maxUses: inviteData.maxUses,
     expiresAt: inviteData.expiresAt,
-  });
+  };
+  const payload = JSON.stringify(body);
 
   return new Promise((resolve) => {
     try {
@@ -293,6 +296,8 @@ async function registerInviteWithAuth(inviteData) {
         headers: {
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(payload),
+          ...signedRegistryHeaders({ action: 'invite-register', code: inviteData.code,
+            method: 'POST', path: apiUrl.pathname, body }),
         },
       }, (res) => {
         let data = '';
@@ -342,7 +347,7 @@ async function registerInviteWithAuth(inviteData) {
   });
 }
 
-function requestToAuthServer({ path, method, payload = null, timeoutMs = 10000 }) {
+function requestToAuthServer({ path, method, action, code, payload = null, timeoutMs = 10000 }) {
   return new Promise((resolve) => {
     try {
       const authServerUrl = getAuthServerUrl();
@@ -355,10 +360,10 @@ function requestToAuthServer({ path, method, payload = null, timeoutMs = 10000 }
         port: apiUrl.port,
         path: `${apiUrl.pathname}${apiUrl.search || ''}`,
         method,
-        headers: body ? {
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(body),
-        } : {},
+        headers: {
+          ...signedRegistryHeaders({ action, code, method, path: apiUrl.pathname, body: payload }),
+          ...(body ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } : {}),
+        },
       }, (res) => {
         let data = '';
         res.on('data', (chunk) => { data += chunk; });
@@ -399,6 +404,8 @@ async function deleteInviteFromAuth(code) {
   return requestToAuthServer({
     path: `/api/invites/${encodeURIComponent(code)}`,
     method: 'DELETE',
+    action: 'invite-delete',
+    code,
   });
 }
 
@@ -406,6 +413,8 @@ async function deleteDiscoveryFromAuth(code) {
   return requestToAuthServer({
     path: `/api/discovery/by-invite/${encodeURIComponent(code)}`,
     method: 'DELETE',
+    action: 'discovery-delete',
+    code,
   });
 }
 
@@ -413,6 +422,8 @@ async function registerDiscoveryWithAuth(code, publishedBy) {
   return requestToAuthServer({
     path: '/api/discovery/register',
     method: 'POST',
+    action: 'discovery-register',
+    code,
     payload: {
       inviteCode: code,
       publishedBy: publishedBy || null,
@@ -707,6 +718,7 @@ router.get('/:code/probe', (req, res) => {
     channelId: invite.channel_id || null,
     maxUses: Number(invite.max_uses || 0),
     expiresAt: invite.expires_at || null,
+    ...getPublicRealmIdentity(),
   });
 });
 
@@ -731,8 +743,9 @@ router.post('/:code/accept', (req, res) => {
     return res.status(410).json({ error: 'Invite has reached maximum uses' });
   }
 
-  // Increment usage count
-  db.prepare('UPDATE invites SET current_uses = current_uses + 1 WHERE code = ?').run(code);
+  // This public endpoint only resolves an invite. Membership creation in
+  // /api/auth/central consumes it atomically with the join; counting here lets
+  // anyone with the code exhaust a limited invite without joining.
 
   const serverName = db.prepare('SELECT value FROM server_settings WHERE key = ?').get('server_name')?.value || 'CatRealm Server';
   const serverUrl = getPublicServerUrl(req);

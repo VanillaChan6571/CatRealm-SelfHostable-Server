@@ -86,6 +86,7 @@ async function fixture(t, mode = 'mixed', { centralRow = true, centralUsername =
     '../usernameBlocklist': { isBlockedUsername: () => false },
     '../settings': { getSetting: (_key, fallback) => fallback },
     '../lib/auditLog': { AUDIT_ACTIONS: { ACCOUNT_CLAIM: 'ACCOUNT_CLAIM', ACCOUNT_CREDENTIAL_UPDATE: 'ACCOUNT_CREDENTIAL_UPDATE' }, logAuditAction: () => {} },
+    '../lib/centralInviteAcceptOutbox': { queueInviteAcceptance: () => null, deliverInviteAcceptance: async () => true },
   }, { process: { env: {
     AUTH_SERVER_URL: 'https://auth.catrealm.app', PUBLIC_SERVER_URL: REALM_ORIGIN,
     SERVER_MODE: mode, LOCAL_TOTP_ENCRYPTION_KEY: 'a'.repeat(64),

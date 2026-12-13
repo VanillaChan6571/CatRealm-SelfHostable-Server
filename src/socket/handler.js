@@ -26,13 +26,15 @@ const { threadPolicy, tagMediaMessage } = require('../channelPolicy');
 const { normalizeReactionToken, toggleMessageReaction } = require('../reactions');
 const { relayMentionPush, relayMentionNotifications } = require('../lib/pushRelay');
 const { AUDIT_ACTIONS, logAuditAction } = require('../lib/auditLog');
-const { localUploadSuffix, resolveUploadForDeletion } = require('../lib/uploadPaths');
+const { resolveUploadForDeletion } = require('../lib/uploadPaths');
+const { normalizeMessageAttachments } = require('../lib/attachmentMetadata');
 const {
   createSelfHostMediaSessionWithFallback,
   getSelfHostMediaContexts,
 } = require('../routes/media');
 const { getMediaCapability } = require('../lib/mediaConfig');
 const { normalizeSendNonce, lookupSentNonce, rememberSentNonce } = require('../lib/sendNonceCache');
+const { getActiveTimeout } = require('../lib/moderationTimeout');
 const { assignVoiceRegion, markVoiceOccupied, markVoiceEmpty, switchOccupiedVoiceRegion, trackRegionSwitch, reportRegionSwitchResult, clearRegionSwitch, getVoiceRegionSession } = require('../lib/voiceRegionState');
 const COMPACT_EXTERNAL_TOKEN_REGEX = /:(https?:\/\/[^\s:]+(?::\d{1,5})?):(?:(sticker):)?([a-z0-9_-]{1,64})(?::([a-z0-9_-]{3,128}))?:/gi;
 const COMPACT_OWNER_TOKEN_REGEX = /:(?:(sticker):)?[a-z0-9_-]{1,64}:[a-z0-9_-]{3,128}:/gi;
@@ -100,6 +102,29 @@ const theaterReactionLimits = new Map();
 const botEventLimits = new Map();
 const BOT_EVENT_LIMIT = 30;
 const BOT_EVENT_WINDOW_MS = 10 * 1000;
+const HUMAN_SEND_WINDOW_MS = 10 * 1000;
+const HUMAN_SEND_USER_LIMIT = 30;
+const HUMAN_SEND_CHANNEL_LIMIT = 8;
+const humanUserSends = new Map();
+const humanChannelSends = new Map();
+let lastHumanSendSweep = 0;
+
+function humanMessageAllowed(userId, channelId, now = Date.now()) {
+  if (now - lastHumanSendSweep >= 60 * 1000) {
+    for (const [key, value] of humanUserSends) if (value.resetAt <= now) humanUserSends.delete(key);
+    for (const [key, value] of humanChannelSends) if (value.resetAt <= now) humanChannelSends.delete(key);
+    lastHumanSendSweep = now;
+  }
+  const channelKey = `${userId}\0${channelId}`;
+  const userEntry = humanUserSends.get(userId);
+  const channelEntry = humanChannelSends.get(channelKey);
+  const userCount = userEntry && userEntry.resetAt > now ? userEntry.count : 0;
+  const channelCount = channelEntry && channelEntry.resetAt > now ? channelEntry.count : 0;
+  if (userCount >= HUMAN_SEND_USER_LIMIT || channelCount >= HUMAN_SEND_CHANNEL_LIMIT) return false;
+  humanUserSends.set(userId, { count: userCount + 1, resetAt: userCount ? userEntry.resetAt : now + HUMAN_SEND_WINDOW_MS });
+  humanChannelSends.set(channelKey, { count: channelCount + 1, resetAt: channelCount ? channelEntry.resetAt : now + HUMAN_SEND_WINDOW_MS });
+  return true;
+}
 
 function botEventAllowed(userId) {
   const now = Date.now();
@@ -1552,7 +1577,10 @@ function setupSocketHandlers(io) {
     });
 
     // ── Send a message ─────────────────────────────────────────────────────────
-    socket.on('message:send', ({ channelId, content, attachment, attachments: attachmentsRaw, threadId, replyToId, forwardFromId, forwardMeta, nsfwTags, voice_expires_at, scheduled_at, client_nonce }, ack) => {
+    socket.on('message:send', (payload, ack) => {
+      const { channelId, content, attachment, attachments: attachmentsRaw, threadId, replyToId, forwardFromId,
+        forwardMeta, nsfwTags, voice_expires_at, scheduled_at, client_nonce } =
+        payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
       const reply = (payload) => { if (typeof ack === 'function') ack(payload); };
       const fail = (error) => { socket.emit('error', error); reply({ status: socketErrorStatus(error), error }); };
       touchActivity(user.id);
@@ -1565,18 +1593,19 @@ function setupSocketHandlers(io) {
         if (priorSend.message) socket.emit('message:new', priorSend.message);
         return reply({ status: 'ok', messageId: priorSend.messageId, scheduled: priorSend.scheduled, duplicate: true });
       }
+      if (!user.is_bot && getActiveTimeout(db, user.id)) {
+        return fail('You are timed out from sending messages');
+      }
       if (user.is_bot && !botEventAllowed(user.id)) {
         return fail('Bot rate limit exceeded — slow down');
       }
-      // Normalize to array — accept both legacy single `attachment` and new `attachments[]`
-      const attachmentsArray = (Array.isArray(attachmentsRaw) ? attachmentsRaw : [])
-        .filter((a) => a && typeof a.url === 'string');
-      if (attachmentsArray.length === 0 && attachment && typeof attachment.url === 'string') {
-        attachmentsArray.push(attachment);
-      }
-      if (attachmentsArray.some((att) => [att.url, att.thumbnailUrl, att.thumbnail_url].some(
-        (url) => typeof url === 'string' && url.startsWith('/ugc/images/') && !localUploadSuffix(url)
-      ))) return fail('Invalid attachment URL');
+      if (typeof channelId !== 'string' || channelId.length > 128) return fail('Invalid channel');
+      // Bound and copy client metadata before it reaches JSON.stringify or SQLite.
+      const rawAttachments = Array.isArray(attachmentsRaw) && attachmentsRaw.length > 0
+        ? attachmentsRaw : (attachment ? [attachment] : []);
+      const normalizedAttachments = normalizeMessageAttachments(rawAttachments);
+      if (normalizedAttachments.error) return fail(normalizedAttachments.error);
+      const attachmentsArray = normalizedAttachments.attachments;
       const hasText = typeof content === 'string' && content.trim().length > 0;
       const hasAttachment = attachmentsArray.length > 0;
       let safetyRestricted = false;
@@ -1608,6 +1637,9 @@ function setupSocketHandlers(io) {
       }
       if (channel.type === 'media' && hasText) {
         return fail('Media channels do not allow text-only messages');
+      }
+      if (!user.is_bot && !humanMessageAllowed(user.id, channelId)) {
+        return fail('Message rate limit exceeded — slow down');
       }
 
       // Check slowmode. A thread has its own (set on the thread, its channel or its category,
@@ -1726,7 +1758,7 @@ function setupSocketHandlers(io) {
       const attachmentUrl = firstAtt ? firstAtt.url : null;
       const attachmentType = firstAtt ? firstAtt.mime : null;
       const attachmentSize = firstAtt ? firstAtt.size : null;
-      const attachmentsJson = attachmentsArray.length > 0 ? JSON.stringify(attachmentsArray) : null;
+      const attachmentsJson = normalizedAttachments.json;
       const normalizedNsfwTags = hasAttachment && Array.isArray(nsfwTags)
         ? Array.from(new Set(
           nsfwTags
@@ -1832,9 +1864,12 @@ function setupSocketHandlers(io) {
     });
 
     // ── Invoke a bot slash command ─────────────────────────────────────────────
-    socket.on('interaction:invoke', ({ botId, command, channelId, threadId, replyToId, targetMessageId, options, nonce }, ack) => {
+    socket.on('interaction:invoke', (payload, ack) => {
+      const { botId, command, channelId, threadId, replyToId, targetMessageId, options, nonce } =
+        payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
       const reply = (payload) => { if (typeof ack === 'function') ack({ nonce: nonce || null, ...payload }); };
       if (user.is_bot) return reply({ status: 'denied', error: 'Bots cannot invoke commands' });
+      if (getActiveTimeout(db, user.id)) return reply({ status: 'denied', error: 'You are timed out from sending messages' });
       touchActivity(user.id);
       if (typeof botId !== 'string' || typeof command !== 'string' || typeof channelId !== 'string') {
         return reply({ status: 'invalid', error: 'Missing botId/command/channelId' });

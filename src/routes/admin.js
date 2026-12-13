@@ -87,7 +87,7 @@ router.get('/settings', requirePermission(PERMISSIONS.MANAGE_SERVER), (req, res)
     'registration_open',
     process.env.REGISTRATION_OPEN !== 'false' ? 'true' : 'false'
   );
-  const mediaMaxMb = Number(getSetting('media_max_mb', '50'));
+  const mediaMaxMb = Math.min(980, Number(getSetting('media_max_mb', '50')));
   const maxPins = Number(getSetting('max_pins', '300'));
   const avatarMaxMb = Number(getSetting('avatar_max_mb', '10'));
   const mentionAlias = getSetting('mention_alias', '@everyone');
@@ -153,7 +153,7 @@ router.put('/settings', requirePermission(PERMISSIONS.MANAGE_SERVER), (req, res)
   if (req.user?.is_owner) {
     const mediaMaxMb = Number(req.body?.mediaMaxMb);
     if (Number.isFinite(mediaMaxMb) && mediaMaxMb >= 1 && Number.isInteger(mediaMaxMb)) {
-      if (isMediaHardLimitRemoved() || mediaMaxMb <= 980) {
+      if (mediaMaxMb <= 980) {
         setSetting('media_max_mb', String(mediaMaxMb));
       }
     }
@@ -188,7 +188,7 @@ router.put('/settings', requirePermission(PERMISSIONS.MANAGE_SERVER), (req, res)
     name: getSetting('server_name', name.trim()),
     description: getSetting('server_description', ''),
     registrationOpen: getSetting('registration_open', 'true') === 'true',
-    mediaMaxMb: Number(getSetting('media_max_mb', '50')),
+    mediaMaxMb: Math.min(980, Number(getSetting('media_max_mb', '50'))),
     maxPins: Number(getSetting('max_pins', '300')),
     avatarMaxMb: Number(getSetting('avatar_max_mb', '10')),
     mentionAlias: getSetting('mention_alias', '@everyone'),
@@ -635,6 +635,10 @@ router.delete('/roles/:id', requirePermission(PERMISSIONS.MANAGE_ROLES), (req, r
   const existing = db.prepare('SELECT * FROM roles WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Role not found' });
   if (existing.is_default) return res.status(400).json({ error: 'Cannot delete default role' });
+  if (!req.user?.is_owner && req.user?.role !== 'owner' &&
+      Number(existing.position) >= getHighestRolePosition(req.user.id)) {
+    return res.status(403).json({ error: 'You can only delete roles below your highest role' });
+  }
   db.prepare('DELETE FROM roles WHERE id = ?').run(id);
   logAuditAction(AUDIT_ACTIONS.ROLE_DELETE, req.user.id, {
     targetType: 'role',

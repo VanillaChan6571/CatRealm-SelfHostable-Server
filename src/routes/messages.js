@@ -8,6 +8,8 @@ const { attachReactionsToMessages, normalizeReactionToken, removeMessageReaction
 const { emitToChannel } = require('../socket/handler');
 const { tagMediaMessage } = require('../channelPolicy');
 const { attachSafetyArtifacts } = require('../safety');
+const { getActiveTimeout } = require('../lib/moderationTimeout');
+const { normalizeMessageAttachments } = require('../lib/attachmentMetadata');
 
 function attachNsfwTags(messages) {
   if (!Array.isArray(messages) || messages.length === 0) return messages;
@@ -130,6 +132,9 @@ router.get('/:channelId', (req, res) => {
 
 // POST /api/messages/forum - Create a forum post body message, returns it with id
 router.post('/forum', (req, res) => {
+  if (!req.user?.is_bot && getActiveTimeout(db, req.user?.id)) {
+    return res.status(403).json({ error: 'You are timed out from sending messages' });
+  }
   const { channelId, content, attachments } = req.body ?? {};
   if (!channelId || typeof content !== 'string' || !content.trim()) {
     return res.status(400).json({ error: 'channelId and content required' });
@@ -143,13 +148,17 @@ router.post('/forum', (req, res) => {
   if (!hasChannelPermission(req.user, channelId, PERMISSIONS.SEND_MESSAGES, db)) {
     return res.status(403).json({ error: 'Missing permission: send_messages' });
   }
+  const normalizedAttachments = normalizeMessageAttachments(attachments ?? []);
+  if (normalizedAttachments.error) return res.status(400).json({ error: normalizedAttachments.error });
+  if (normalizedAttachments.attachments.length > 0 &&
+      !hasChannelPermission(req.user, channelId, PERMISSIONS.ATTACH_FILES, db)) {
+    return res.status(403).json({ error: 'Missing permission: send_media' });
+  }
 
   const id = randomUUID();
   const now = Math.floor(Date.now() / 1000);
   const stored = encryptMessageContent(content.trim());
-  const attachmentsJson = Array.isArray(attachments) && attachments.length > 0
-    ? JSON.stringify(attachments.map((a) => ({ url: a.url, mime: a.mime ?? null, size: a.size ?? null })))
-    : null;
+  const attachmentsJson = normalizedAttachments.json;
   db.prepare('INSERT INTO messages (id, channel_id, user_id, content, attachments, created_at) VALUES (?, ?, ?, ?, ?, ?)')
     .run(id, channelId, req.user.id, stored, attachmentsJson, now);
   // Forum post bodies with media get the channel's automatic spoiler/NSFW marks too.

@@ -544,6 +544,18 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_invites_creator ON invites(creator_user_id);
   CREATE INDEX IF NOT EXISTS idx_invites_expires ON invites(expires_at);
 
+  -- A successful local join is authoritative. Retry its signed Central usage
+  -- receipt with the same accept_id until Central acknowledges it.
+  CREATE TABLE IF NOT EXISTS central_invite_accept_outbox (
+    accept_id  TEXT PRIMARY KEY,
+    code       TEXT NOT NULL,
+    user_id    TEXT NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    attempts   INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    terminal_at INTEGER
+  );
+
   CREATE TABLE IF NOT EXISTS expressions (
     id          TEXT PRIMARY KEY,
     name        TEXT NOT NULL,
@@ -625,6 +637,10 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_local_username_renames_original
     ON local_username_renames(original_username);
 `);
+const inviteOutboxColumns = db.prepare('PRAGMA table_info(central_invite_accept_outbox)').all().map((column) => column.name);
+if (!inviteOutboxColumns.includes('terminal_at')) {
+  db.prepare('ALTER TABLE central_invite_accept_outbox ADD COLUMN terminal_at INTEGER').run();
+}
 const localTotpCount = db.prepare("SELECT COUNT(*) AS count FROM users WHERE local_auth_method = 'totp'").get().count;
 let localTotpKey = getEnvValue(['LOCAL_TOTP_ENCRYPTION_KEY']);
 const localTotpKeyHash = db.prepare("SELECT value FROM server_settings WHERE key = 'local_totp_key_hash'").get()?.value;

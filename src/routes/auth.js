@@ -14,6 +14,7 @@ const { DEFAULT_AVATAR_URL } = require('../lib/defaultAvatar');
 const QRCode = require('qrcode');
 const localTotp = require('../lib/localTotp');
 const { newCentralAuthUntil, signCentralRealmToken } = require('../lib/centralRealmSession');
+const { queueInviteAcceptance, deliverInviteAcceptance } = require('../lib/centralInviteAcceptOutbox');
 
 function validLocalUsername(username) {
   return typeof username === 'string' && /^[a-zA-Z0-9_]{4,32}$/.test(username);
@@ -753,14 +754,17 @@ router.post('/central', async (req, res) => {
     return res.status(409).json({ error: 'This Central identity has multiple Realm records. Contact a Realm administrator.' });
   }
   const welcomeEnabled = getSetting('welcome_board_enabled', '0') === '1';
+  let queuedInviteAcceptId = null;
 
   if (!localUser) {
     // Keep invite use and membership creation atomic if a write fails.
     let created;
     try { created = db.transaction(() => {
+      let consumedInviteCode = null;
       if (!registrationOpen()) {
         const inviteResult = consumeInviteForJoin(inviteCode);
         if (!inviteResult.ok) return { inviteError: inviteResult };
+        consumedInviteCode = String(inviteCode).trim();
       }
 
       const renamed = reserveCentralUsername(centralUser.id, centralUser.username);
@@ -774,7 +778,8 @@ router.post('/central', async (req, res) => {
       if (defaultRole) {
         db.prepare('INSERT OR IGNORE INTO user_roles (user_id, role_id) VALUES (?, ?)').run(id, defaultRole.id);
       }
-      return { user: db.prepare('SELECT * FROM users WHERE id = ?').get(id), renamed };
+      const acceptId = consumedInviteCode ? queueInviteAcceptance(consumedInviteCode, id) : null;
+      return { user: db.prepare('SELECT * FROM users WHERE id = ?').get(id), renamed, acceptId };
     })(); } catch (error) {
       if (error.code === 'ACCOUNT_CLAIM_CONFLICT') {
         return res.status(409).json({ error: 'This Central username already belongs to another Central Realm identity.' });
@@ -785,6 +790,7 @@ router.post('/central', async (req, res) => {
       return res.status(created.inviteError.status).json({ error: created.inviteError.error });
     }
     localUser = created.user;
+    queuedInviteAcceptId = created.acceptId;
     announceLocalUsernameRenames(created.renamed, centralUser.id);
     announceMemberJoin();
     logAuditAction(AUDIT_ACTIONS.MEMBER_JOIN, localUser.id, {
@@ -799,14 +805,17 @@ router.post('/central', async (req, res) => {
   }
 
   if (Number(localUser.is_member ?? 1) !== 1) {
-    const inviteResult = consumeInviteForJoin(inviteCode);
-    if (!inviteResult.ok) {
-      return res.status(inviteResult.status).json({ error: inviteResult.error });
+    const rejoined = db.transaction(() => {
+      const inviteResult = consumeInviteForJoin(inviteCode);
+      if (!inviteResult.ok) return { inviteError: inviteResult };
+      db.prepare('UPDATE users SET is_member = 1, left_server = 0, membership_started_at = unixepoch() WHERE id = ?').run(localUser.id);
+      if (welcomeEnabled) db.prepare('UPDATE users SET onboarding_completed = 0 WHERE id = ?').run(localUser.id);
+      return { acceptId: queueInviteAcceptance(String(inviteCode).trim(), localUser.id) };
+    })();
+    if (rejoined.inviteError) {
+      return res.status(rejoined.inviteError.status).json({ error: rejoined.inviteError.error });
     }
-    db.prepare('UPDATE users SET is_member = 1, left_server = 0, membership_started_at = unixepoch() WHERE id = ?').run(localUser.id);
-    if (welcomeEnabled) {
-      db.prepare('UPDATE users SET onboarding_completed = 0 WHERE id = ?').run(localUser.id);
-    }
+    queuedInviteAcceptId = rejoined.acceptId;
     localUser = db.prepare('SELECT * FROM users WHERE id = ?').get(localUser.id);
     announceMemberJoin();
     logAuditAction(AUDIT_ACTIONS.MEMBER_JOIN, localUser.id, {
@@ -814,6 +823,14 @@ router.post('/central', async (req, res) => {
       targetId: localUser.id,
       details: { username: localUser.username, account_type: 'central', rejoin: true },
     });
+  }
+
+  // The local membership transaction has committed. Central receives an
+  // idempotent, signed usage receipt; its durable outbox retries on failure.
+  if (queuedInviteAcceptId) {
+    try { await deliverInviteAcceptance(queuedInviteAcceptId); } catch (error) {
+      pteroLog(`[Invites] Central usage receipt queued for retry: ${error.message}`);
+    }
   }
 
   // Older Realm builds created `name_central` instead of giving Central its

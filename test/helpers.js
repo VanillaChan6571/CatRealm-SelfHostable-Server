@@ -44,6 +44,7 @@ function makeDatabase() {
       edited INTEGER DEFAULT 0, interaction_meta TEXT);
     CREATE TABLE message_nsfw_tags (message_id TEXT, tag TEXT);
     CREATE TABLE bans (user_id TEXT);
+    CREATE TABLE timeouts (user_id TEXT PRIMARY KEY, expires_at INTEGER, reason TEXT, created_by TEXT, created_at INTEGER);
     INSERT INTO users (id, username) VALUES ('alice', 'Alice'), ('bob', 'Bob');
     INSERT INTO channels (id, name) VALUES ('public', 'Public'), ('private', 'Private');
     INSERT INTO threads VALUES ('public-thread', 'public', 'bob', 'Bob thread'), ('private-thread', 'private', 'bob', 'Private thread');

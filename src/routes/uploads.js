@@ -4,7 +4,7 @@ const fs = require('fs');
 const crypto = require('crypto');
 const multer = require('multer');
 const db = require('../db');
-const { PERMISSIONS, hasPermission, hasChannelPermission } = require('../permissions');
+const { PERMISSIONS, hasChannelPermission } = require('../permissions');
 const { getSetting } = require('../settings');
 
 function isMediaLinkRestricted(userId) {
@@ -26,10 +26,32 @@ if (!fs.existsSync(UGC_IMAGES_DIR)) fs.mkdirSync(UGC_IMAGES_DIR, { recursive: tr
 const UGC_THUMBS_DIR = path.join(UGC_IMAGES_DIR, 'thumbs');
 if (!fs.existsSync(UGC_THUMBS_DIR)) fs.mkdirSync(UGC_THUMBS_DIR, { recursive: true });
 
-const MEDIA_REMOVE_LIMITS = (() => {
-  const value = String(process.env.MEDIA_REMOVE_LIMITS || '').trim().toLowerCase();
-  return value === '1' || value === 'true' || value === 'yes' || value === 'on';
-})();
+const HARD_CHAT_UPLOAD_BYTES = 980 * 1024 * 1024;
+const USER_UPLOAD_HOURLY_BYTES = 2 * 1024 * 1024 * 1024;
+const USER_UPLOAD_CONCURRENCY = 2;
+const uploadBudgets = new Map();
+let lastBudgetSweep = 0;
+
+function configuredChatUploadLimit() {
+  const configuredMb = Number(getSetting('media_max_mb', '50'));
+  if (!Number.isFinite(configuredMb) || configuredMb <= 0) return 50 * 1024 * 1024;
+  return Math.min(Math.floor(configuredMb * 1024 * 1024), HARD_CHAT_UPLOAD_BYTES);
+}
+
+function uploadAuthorization(user, channelId, purpose) {
+  const channel = db.prepare('SELECT type FROM channels WHERE id = ?').get(channelId);
+  if (!channel) return { status: 404, error: 'Channel not found' };
+  if (purpose === 'board-background' || purpose === 'tracker-background') {
+    const kind = purpose === 'board-background' ? 'board' : 'tracker';
+    const permission = kind === 'board' ? 'MANAGE_BOARDS' : 'MANAGE_ISSUES';
+    if (channel.type !== kind || !hasChannelPermission(user, channelId, permission, db)) {
+      return { status: 403, error: `Missing permission: ${permission.toLowerCase()}` };
+    }
+  } else if (!hasChannelPermission(user, channelId, PERMISSIONS.ATTACH_FILES, db)) {
+    return { status: 403, error: 'Missing permission: send_media' };
+  }
+  return null;
+}
 
 const MIME_TO_EXT = {
   'image/png': '.png',
@@ -162,63 +184,99 @@ const storage = multer.diskStorage({
   },
 });
 
-const upload = multer({
-  storage,
-  ...(MEDIA_REMOVE_LIMITS
-    ? {}
-    : {
-        limits: {
-          // Hard ceiling matches owner-configurable media_max_mb upper bound.
-          fileSize: 980 * 1024 * 1024,
-        },
-      }),
-  fileFilter: (_req, file, cb) => {
-    if (!uploadExtension(file)) return cb(new Error('Invalid file type'));
-    cb(null, true);
-  },
-});
+function authorizeChatUpload(req, res, next) {
+  if (!req.user?.id) return res.status(401).json({ error: 'Unauthorized' });
+  if (isMediaLinkRestricted(req.user.id)) return res.status(403).json({ code: 'SAFETY_MEDIA_RESTRICTED', error: 'Media uploads are temporarily restricted while a child-safety report is reviewed.' });
+  // Multipart fields may arrive after the file. Require authorization metadata
+  // in the URL so denied requests never enter Multer's disk storage.
+  const channelId = typeof req.query?.channelId === 'string' ? req.query.channelId.trim() : '';
+  const purpose = typeof req.query?.purpose === 'string' ? req.query.purpose : '';
+  if (!channelId || channelId.length > 128 || (purpose && !['board-background', 'tracker-background'].includes(purpose))) {
+    return res.status(400).json({ error: 'A valid channelId and purpose are required in the upload URL' });
+  }
+  const denied = uploadAuthorization(req.user, channelId, purpose);
+  if (denied) return res.status(denied.status).json({ error: denied.error });
+
+  const now = Date.now();
+  if (now - lastBudgetSweep >= 60 * 1000) {
+    for (const [key, value] of uploadBudgets) {
+      if (value.active === 0 && now - value.windowStart >= 60 * 60 * 1000) uploadBudgets.delete(key);
+    }
+    lastBudgetSweep = now;
+  }
+  const maxBytes = configuredChatUploadLimit();
+  let budget = uploadBudgets.get(req.user.id);
+  if (!budget || (budget.active === 0 && now - budget.windowStart >= 60 * 60 * 1000)) {
+    budget = { windowStart: now, usedBytes: 0, reservedBytes: 0, active: 0 };
+    uploadBudgets.set(req.user.id, budget);
+  }
+  if (budget.active >= USER_UPLOAD_CONCURRENCY ||
+      budget.usedBytes + budget.reservedBytes + maxBytes > USER_UPLOAD_HOURLY_BYTES) {
+    return res.status(429).json({ error: 'Upload budget exceeded; try again later' });
+  }
+  budget.active += 1;
+  budget.reservedBytes += maxBytes;
+  const socketBytesAtStart = req.socket?.bytesRead || 0;
+  let receivedBytes = 0;
+  req.on('data', (chunk) => { receivedBytes += chunk.length; });
+  let released = false;
+  req.releaseUploadSlot = (bytes = 0) => {
+    if (released) return;
+    released = true;
+    budget.active -= 1;
+    budget.reservedBytes -= maxBytes;
+    budget.usedBytes += Math.min(maxBytes, Math.max(0, bytes, receivedBytes));
+  };
+  res.once('close', () => req.releaseUploadSlot((req.socket?.bytesRead || 0) - socketBytesAtStart));
+  req.uploadContext = { channelId, purpose, maxBytes };
+  next();
+}
+
+function ingestChatUpload(req, res, next) {
+  multer({
+    storage,
+    limits: { fileSize: req.uploadContext.maxBytes, files: 1, fields: 2, parts: 3, fieldSize: 256 },
+    fileFilter: (_req, file, cb) => {
+      if (!uploadExtension(file)) return cb(new Error('Invalid file type'));
+      cb(null, true);
+    },
+  }).single('file')(req, res, (error) => {
+    req.releaseUploadSlot(req.file?.size || 0);
+    if (error) {
+      if (req.file?.path) fs.unlink(req.file.path, () => {});
+      if (error.code === 'LIMIT_FILE_SIZE') return res.status(413).json({ error: 'File exceeds configured upload limit' });
+      return next(error);
+    }
+    next();
+  });
+}
 
 // POST /api/uploads/chat
-router.post('/chat', (req, res, next) => {
-  if (isMediaLinkRestricted(req.user.id)) return res.status(403).json({ code: 'SAFETY_MEDIA_RESTRICTED', error: 'Media uploads are temporarily restricted while a child-safety report is reviewed.' });
-  next();
-}, upload.single('file'), async (req, res) => {
+router.post('/chat', authorizeChatUpload, ingestChatUpload, async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'File required' });
 
   const cleanupUploadedFile = () => {
-    if (req.file?.path) fs.unlink(req.file.path, () => {});
+    if (req.file?.path) {
+      try { fs.unlinkSync(req.file.path); } catch {}
+    }
   };
 
-  const channelId = typeof req.body?.channelId === 'string' ? req.body.channelId.trim() : '';
-  const appearanceKind = req.body?.purpose === 'board-background' ? 'board'
-    : req.body?.purpose === 'tracker-background' ? 'tracker' : null;
-  if (appearanceKind) {
-    const channel = channelId && db.prepare('SELECT type FROM channels WHERE id = ?').get(channelId);
-    const permission = appearanceKind === 'board' ? 'MANAGE_BOARDS' : 'MANAGE_ISSUES';
-    if (channel?.type !== appearanceKind || !hasChannelPermission(req.user, channelId, permission, db)) {
-      cleanupUploadedFile();
-      return res.status(403).json({ error: `Missing permission: ${permission.toLowerCase()}` });
-    }
+  const { channelId, purpose } = req.uploadContext;
+  if ((req.body?.channelId && req.body.channelId !== channelId) ||
+      (req.body?.purpose && req.body.purpose !== purpose)) {
+    cleanupUploadedFile();
+    return res.status(400).json({ error: 'Upload metadata does not match the authorized channel' });
+  }
+  const denied = uploadAuthorization(req.user, channelId, purpose);
+  if (denied || isMediaLinkRestricted(req.user.id)) {
+    cleanupUploadedFile();
+    return res.status(403).json({ error: denied?.error || 'Media uploads are restricted' });
+  }
+  if (purpose) {
     if (!isChannelBackgroundImage(req.file)) {
       cleanupUploadedFile();
       return res.status(400).json({ error: 'Channel background must be a PNG, JPEG, WebP, or GIF image' });
     }
-  } else if (channelId) {
-    if (!hasChannelPermission(req.user, channelId, PERMISSIONS.ATTACH_FILES, db)) {
-      cleanupUploadedFile();
-      return res.status(403).json({ error: 'Missing permission: send_media' });
-    }
-  } else if (!hasPermission(req.user, PERMISSIONS.SEND_MEDIA)) {
-    // Backward-compatible fallback for older clients that do not send channelId.
-    cleanupUploadedFile();
-    return res.status(403).json({ error: 'Missing permission: send_media' });
-  }
-
-  const mediaMaxMb = Number(getSetting('media_max_mb', '50'));
-  const maxBytes = mediaMaxMb * 1024 * 1024;
-  if (req.file.size > maxBytes) {
-    cleanupUploadedFile();
-    return res.status(400).json({ error: `File exceeds ${mediaMaxMb}MB limit` });
   }
 
   const archiveExt = path.extname(req.file.filename).toLowerCase();

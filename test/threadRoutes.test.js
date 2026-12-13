@@ -85,6 +85,18 @@ test('creating a thread names it, posts the opening message and announces it', (
   assert.equal(sent('thread:activity')[0].data.replyCount, 1);
 });
 
+test('timed-out members cannot create threads or opening messages', () => {
+  const { db, call } = setup();
+  db.prepare('INSERT INTO timeouts (user_id, expires_at) VALUES (?, ?)')
+    .run('alice', Math.floor(Date.now() / 1000) + 60);
+  const request = { body: { channelId: 'public', messageId: 'public-message', firstMessage: 'hidden' } };
+  assert.equal(call('post /', 'alice', request).statusCode, 403);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM threads").get().n, 0);
+  db.prepare('UPDATE timeouts SET expires_at = ? WHERE user_id = ?')
+    .run(Math.floor(Date.now() / 1000) - 1, 'alice');
+  assert.equal(call('post /', 'alice', request).statusCode, 201);
+});
+
 test('the opening message is delivered like any other: styled, sent to webhooks, mentions relayed', () => {
   const { call, events, delivered } = setup();
   const created = call('post /', 'alice', {

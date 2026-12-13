@@ -6,7 +6,8 @@ const path = require('node:path');
 const express = require('express');
 const { loadModule } = require('./helpers');
 
-function startUploadServer(t, { canAttach = true, canManageBoard = false, canManageTracker = false, channelType = 'board' } = {}) {
+function startUploadServer(t, { canAttach = true, canManageBoard = false, canManageTracker = false,
+  channelType = 'board', maxMb = 50, removeLimits = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'catrealm-uploads-'));
   const router = loadModule('src/routes/uploads.js', {
     '../db': { prepare: (sql) => ({ get: () => sql.startsWith('SELECT type FROM channels') ? { type: channelType } : null }) },
@@ -16,13 +17,13 @@ function startUploadServer(t, { canAttach = true, canManageBoard = false, canMan
       hasChannelPermission: (_user, _channelId, permission) => permission === 'MANAGE_BOARDS' ? canManageBoard
         : permission === 'MANAGE_ISSUES' ? canManageTracker : canAttach,
     },
-    '../settings': { getSetting: () => '50' },
+    '../settings': { getSetting: () => String(maxMb) },
     '../mediaCompression': {
       classifyChatUploadForCompression: () => ({ kind: 'none' }),
       compressChatImageInline: async () => null,
       enqueueChatVideoCompression: () => {},
     },
-  }, { process: { env: { UGC_IMAGES_DIR: dir } } });
+  }, { process: { env: { UGC_IMAGES_DIR: dir, MEDIA_REMOVE_LIMITS: removeLimits ? '1' : '0' } } });
   const app = express();
   app.use((req, _res, next) => { req.user = { id: 'alice' }; next(); });
   app.use('/api/uploads', router);
@@ -32,12 +33,16 @@ function startUploadServer(t, { canAttach = true, canManageBoard = false, canMan
   const base = `http://127.0.0.1:${server.address().port}`;
   return {
     dir,
-    upload: async (bytes, filename, type, purpose) => {
+    router,
+    upload: async (bytes, filename, type, purpose, { queryChannelId = 'general', bodyChannelId = 'general' } = {}) => {
       const form = new FormData();
       form.append('file', new Blob([bytes], { type }), filename);
-      form.append('channelId', 'general');
+      form.append('channelId', bodyChannelId);
       if (purpose) form.append('purpose', purpose);
-      const res = await fetch(`${base}/api/uploads/chat`, { method: 'POST', body: form });
+      const url = new URL(`${base}/api/uploads/chat`);
+      if (queryChannelId) url.searchParams.set('channelId', queryChannelId);
+      if (purpose) url.searchParams.set('purpose', purpose);
+      const res = await fetch(url, { method: 'POST', body: form });
       return { status: res.status, body: await res.json() };
     },
   };
@@ -60,6 +65,49 @@ test('archives upload as downloads with a safe display name', async (t) => {
   assert.equal(rar.status, 200);
   assert.equal(rar.body.mime, 'application/vnd.rar');
   assert.equal(fs.readdirSync(dir).filter((f) => f.endsWith('.rar')).length, 1);
+});
+
+test('uploads reserve per-user concurrency and hourly byte budget before ingestion', (t) => {
+  const { router } = startUploadServer(t, { maxMb: 2000, removeLimits: true });
+  const preflight = router.stack.find((layer) => layer.route?.path === '/chat').route.stack[0].handle;
+  const enter = () => {
+    const req = { user: { id: 'alice' }, query: { channelId: 'general' }, socket: { bytesRead: 0 },
+      on(event, callback) { if (event === 'data') this.receive = callback; } };
+    const res = { statusCode: 200, body: null, once() {}, status(code) { this.statusCode = code; return this; }, json(body) { this.body = body; return this; } };
+    let accepted = false;
+    preflight(req, res, () => { accepted = true; });
+    return { req, res, accepted };
+  };
+  const first = enter();
+  const second = enter();
+  assert.equal(first.accepted, true);
+  assert.equal(second.accepted, true);
+  assert.equal(first.req.uploadContext.maxBytes, 980 * 1024 * 1024,
+    'the absolute streaming cap applies even when limits are removed');
+  const concurrent = enter();
+  assert.equal(concurrent.res.statusCode, 429);
+  first.req.receive(Buffer.alloc(1024));
+  first.req.releaseUploadSlot(0);
+  second.req.releaseUploadSlot(980 * 1024 * 1024);
+  const afterSmallFailure = enter();
+  assert.equal(afterSmallFailure.accepted, true);
+  afterSmallFailure.req.releaseUploadSlot(980 * 1024 * 1024);
+  const overBudget = enter();
+  assert.equal(overBudget.res.statusCode, 429);
+});
+
+test('permission and configured size are enforced before or during disk ingestion', async (t) => {
+  const denied = startUploadServer(t, { canAttach: false });
+  const bytes = Buffer.alloc(1024 * 1024 + 1);
+  assert.equal((await denied.upload(bytes, 'denied.png', 'image/png')).status, 403);
+  assert.deepEqual(fs.readdirSync(denied.dir).filter((f) => f !== 'thumbs'), []);
+
+  const limited = startUploadServer(t, { maxMb: 1 });
+  assert.equal((await limited.upload(bytes, 'oversize.png', 'image/png')).status, 413);
+  assert.deepEqual(fs.readdirSync(limited.dir).filter((f) => f !== 'thumbs'), []);
+  assert.equal((await limited.upload(Buffer.from('image'), 'missing.png', 'image/png', null, { queryChannelId: '' })).status, 400);
+  assert.equal((await limited.upload(Buffer.from('image'), 'wrong.png', 'image/png', null, { bodyChannelId: 'another' })).status, 400);
+  assert.deepEqual(fs.readdirSync(limited.dir).filter((f) => f !== 'thumbs'), []);
 });
 
 test('files pretending to be archives, and other types, are rejected and not kept', async (t) => {

@@ -9,6 +9,7 @@ const { emitToChannel, emitToChannelEach, emitMessage, messageAuthorFields, rela
 const { queueMessageCreatedEvent } = require('../webhooks');
 const { recordThreadActivity } = require('../threadActivity');
 const { channelPolicy, isThreadHidden } = require('../channelPolicy');
+const { getActiveTimeout } = require('../lib/moderationTimeout');
 
 const THREAD_NAME_MAX = 100;
 const MESSAGE_MAX = 2000;
@@ -156,6 +157,9 @@ router.post('/:id/read', (req, res) => {
 
 // POST /api/threads
 router.post('/', (req, res) => {
+  if (!req.user?.is_bot && getActiveTimeout(db, req.user?.id)) {
+    return res.status(403).json({ error: 'You are timed out from creating threads' });
+  }
   const { channelId, messageId, name, coverImage, firstMessage } = req.body ?? {};
   if (!channelId || !messageId) return res.status(400).json({ error: 'channelId and messageId required' });
   // Optional opening message, posted into the new thread by its creator.

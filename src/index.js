@@ -32,6 +32,11 @@ function isTruthy(value, fallback = false) {
 // mutation or database open. Realm children are marked CATREALM_REALM_CHILD
 // and continue through the normal single-realm startup below.
 const IS_REALM_CHILD = process.env.CATREALM_REALM_CHILD === '1';
+// The supervisor returns before single-Realm startup. Start one report in the
+// parent for either mode; children are included in the container/process totals.
+if (!IS_REALM_CHILD) {
+  pteroLog(`[CatRealm][Memory] ${memoryReport.startMemoryReport()} (every 5 min in data/logs/memory.log)`);
+}
 if (isTruthy(process.env.MULTI_REALM, false) && !IS_REALM_CHILD) {
   require('./multiRealm/supervisor').run().catch((err) => {
     pteroLog(`[MultiRealm] Fatal: ${err.message}`);
@@ -720,11 +725,7 @@ async function start() {
   setupSocketHandlers(io);
   startWebhookWorker();
   startAuditLogPruner();
-  // Child realms share this container; the parent's line already counts them under "others".
-  if (!IS_REALM_CHILD) {
-    pteroLog(`[CatRealm][Memory] ${memoryReport.startMemoryReport()} (every 5 min in data/logs/memory.log)`);
-  }
-
+  require('./lib/centralInviteAcceptOutbox').startInviteAcceptRetry();
   if (!IS_REALM_CHILD && !updateRuntime.checkerDisabled && shouldAutoUpdate()) {
     const checkerMs = updateConfig().checkerMs;
     setInterval(() => {
