@@ -13,6 +13,7 @@ const {
   deleteWebhook,
 } = require('../webhooks');
 const { AUDIT_ACTIONS, logAuditAction, diffFields } = require('../lib/auditLog');
+const { normalizeCategoryColor } = require('../lib/categoryColor');
 
 function validateOverwriteTarget(targetType, targetId) {
   if (!['role', 'user'].includes(targetType)) {
@@ -57,10 +58,12 @@ router.post('/', (req, res) => {
   if (typeof name !== 'string' || name.trim().length < 2) {
     return res.status(400).json({ error: 'Category name required' });
   }
+  const color = normalizeCategoryColor(req.body?.color);
+  if (!color.ok) return res.status(400).json({ error: 'Invalid category color' });
   const maxPos = db.prepare('SELECT MAX(position) as m FROM categories').get().m || 0;
   const id = randomUUID();
-  db.prepare('INSERT INTO categories (id, name, position) VALUES (?, ?, ?)')
-    .run(id, name.trim(), maxPos + 1);
+  db.prepare('INSERT INTO categories (id, name, position, color) VALUES (?, ?, ?, ?)')
+    .run(id, name.trim(), maxPos + 1, color.value);
   const category = db.prepare('SELECT * FROM categories WHERE id = ?').get(id);
   logAuditAction(AUDIT_ACTIONS.CATEGORY_CREATE, req.user.id, {
     targetType: 'category',
@@ -79,6 +82,13 @@ router.patch('/:id', (req, res) => {
   const { name, position } = req.body ?? {};
   const category = db.prepare('SELECT * FROM categories WHERE id = ?').get(req.params.id);
   if (!category) return res.status(404).json({ error: 'Category not found' });
+  // `color` present (even null) changes it; absent leaves it alone.
+  const hasColor = Object.prototype.hasOwnProperty.call(req.body ?? {}, 'color');
+  const color = hasColor ? normalizeCategoryColor(req.body.color) : null;
+  if (color && !color.ok) return res.status(400).json({ error: 'Invalid category color' });
+  if (color) {
+    db.prepare('UPDATE categories SET color = ? WHERE id = ?').run(color.value, req.params.id);
+  }
   if (typeof name === 'string' && name.trim().length >= 2) {
     db.prepare('UPDATE categories SET name = ? WHERE id = ?').run(name.trim(), req.params.id);
   }
@@ -86,7 +96,7 @@ router.patch('/:id', (req, res) => {
     db.prepare('UPDATE categories SET position = ? WHERE id = ?').run(position, req.params.id);
   }
   const updated = db.prepare('SELECT * FROM categories WHERE id = ?').get(req.params.id);
-  const changes = diffFields(category, updated, ['name', 'position']);
+  const changes = diffFields(category, updated, ['name', 'position', 'color']);
   if (changes) {
     logAuditAction(AUDIT_ACTIONS.CATEGORY_UPDATE, req.user.id, {
       targetType: 'category',

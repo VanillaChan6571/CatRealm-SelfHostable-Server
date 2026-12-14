@@ -570,6 +570,17 @@ db.exec(`
 
   CREATE UNIQUE INDEX IF NOT EXISTS idx_expressions_name_type ON expressions(name COLLATE NOCASE, type);
   CREATE INDEX IF NOT EXISTS idx_expressions_type ON expressions(type);
+
+  -- Keep old names resolvable after a rename: message/reaction tokens identify
+  -- Realm expressions by name rather than by their immutable expression ID.
+  CREATE TABLE IF NOT EXISTS expression_name_aliases (
+    expression_id TEXT NOT NULL REFERENCES expressions(id) ON DELETE CASCADE,
+    family        TEXT NOT NULL CHECK(family IN ('emote', 'sticker')),
+    name          TEXT NOT NULL COLLATE NOCASE,
+    created_at    INTEGER NOT NULL DEFAULT (unixepoch()),
+    PRIMARY KEY (family, name)
+  );
+  CREATE INDEX IF NOT EXISTS idx_expression_name_aliases_expression ON expression_name_aliases(expression_id);
 `);
 
 // â”€â”€ Migrations â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -874,6 +885,18 @@ try {
   db.prepare('CREATE INDEX IF NOT EXISTS idx_audit_log_created ON audit_log(created_at DESC)').run();
 } catch (err) {
   // Indexes may already exist, ignore
+}
+
+// Category colour override (see lib/categoryColor.js); null = automatic.
+const categoryColumns = db.prepare('PRAGMA table_info(categories)').all().map((c) => c.name);
+if (!categoryColumns.includes('color')) {
+  db.prepare('ALTER TABLE categories ADD COLUMN color TEXT').run();
+}
+
+// Channel name colour set by staff; null = the normal colour.
+const channelColorColumns = db.prepare('PRAGMA table_info(channels)').all().map((c) => c.name);
+if (!channelColorColumns.includes('color')) {
+  db.prepare('ALTER TABLE channels ADD COLUMN color TEXT').run();
 }
 
 const channelColumns = db.prepare('PRAGMA table_info(channels)').all().map((c) => c.name);

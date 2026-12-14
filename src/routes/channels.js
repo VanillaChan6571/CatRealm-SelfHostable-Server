@@ -26,6 +26,7 @@ const {
   queueChannelDeletedEvent,
 } = require('../webhooks');
 const { AUDIT_ACTIONS, logAuditAction, diffFields } = require('../lib/auditLog');
+const { normalizeCategoryColor: normalizeNameColor } = require('../lib/categoryColor');
 
 function allowsNsfw(userId) {
   const prefs = db.prepare('SELECT preferences FROM user_content_social_prefs WHERE user_id = ?').get(userId);
@@ -170,13 +171,15 @@ router.post('/', (req, res) => {
 
   const { name, description, type, categoryId, allowDisplayName } = req.body;
   if (!name) return res.status(400).json({ error: 'Channel name required' });
+  const color = normalizeNameColor(req.body?.color);
+  if (!color.ok) return res.status(400).json({ error: 'Invalid channel color' });
 
   const maxPos = db.prepare('SELECT MAX(position) as m FROM channels').get().m || 0;
   const id = randomUUID();
   const channelType = CHANNEL_TYPES.includes(type) ? type : 'basic';
   const channelName = allowDisplayName ? name.trim() : name.toLowerCase().replace(/\s+/g, '-');
-  db.prepare('INSERT INTO channels (id, name, description, type, position, category_id) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(id, channelName, description || null, channelType, maxPos + 1, categoryId || null);
+  db.prepare('INSERT INTO channels (id, name, description, type, position, category_id, color) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(id, channelName, description || null, channelType, maxPos + 1, categoryId || null, color.value);
 
   const channel = db.prepare('SELECT * FROM channels WHERE id = ?').get(id);
   logAuditAction(AUDIT_ACTIONS.CHANNEL_CREATE, req.user.id, {
@@ -227,6 +230,13 @@ router.patch('/:id', (req, res) => {
   const channel = db.prepare('SELECT * FROM channels WHERE id = ?').get(req.params.id);
   if (!channel) return res.status(404).json({ error: 'Channel not found' });
   const systemRulesChannel = isSystemRulesChannel(channel);
+  // `color` present (even null) changes it; absent leaves it alone. Any channel,
+  // the system rules channel included, can be colour-marked.
+  if (Object.prototype.hasOwnProperty.call(req.body ?? {}, 'color')) {
+    const color = normalizeNameColor(req.body.color);
+    if (!color.ok) return res.status(400).json({ error: 'Invalid channel color' });
+    db.prepare('UPDATE channels SET color = ? WHERE id = ?').run(color.value, req.params.id);
+  }
   if (typeof name === 'string' && name.trim().length >= 2) {
     const nextName = systemRulesChannel
       ? name.trim()
@@ -268,7 +278,7 @@ router.patch('/:id', (req, res) => {
     db.prepare('UPDATE channels SET forum_layout = ? WHERE id = ?').run(forumLayout, req.params.id);
   }
   const updated = db.prepare('SELECT * FROM channels WHERE id = ?').get(req.params.id);
-  const changes = diffFields(channel, updated, ['name', 'description', 'type', 'category_id', 'nsfw', 'position', 'forum_layout']);
+  const changes = diffFields(channel, updated, ['name', 'description', 'type', 'category_id', 'nsfw', 'position', 'forum_layout', 'color']);
   if (changes) {
     logAuditAction(AUDIT_ACTIONS.CHANNEL_UPDATE, req.user.id, {
       targetType: 'channel',
@@ -294,8 +304,8 @@ router.post('/:id/duplicate', (req, res) => {
   const maxPos = db.prepare('SELECT MAX(position) as m FROM channels').get().m || 0;
   const id = randomUUID();
   const name = `${channel.name}-copy`;
-  db.prepare('INSERT INTO channels (id, name, description, type, position, category_id) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(id, name, channel.description, channel.type, maxPos + 1, channel.category_id);
+  db.prepare('INSERT INTO channels (id, name, description, type, position, category_id, color) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(id, name, channel.description, channel.type, maxPos + 1, channel.category_id, channel.color ?? null);
   const newChannel = db.prepare('SELECT * FROM channels WHERE id = ?').get(id);
   logAuditAction(AUDIT_ACTIONS.CHANNEL_CREATE, req.user.id, {
     targetType: 'channel',

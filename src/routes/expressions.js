@@ -182,10 +182,33 @@ function withAbsoluteUrl(req, row) {
   }
   return {
     ...row,
+    aliases: db.prepare('SELECT name FROM expression_name_aliases WHERE expression_id = ? ORDER BY created_at, name')
+      .all(row.id).map((alias) => alias.name),
     variants,
     absolute_variants: absoluteVariants,
     absolute_url: `${base}${row.file_url}`,
   };
+}
+
+function expressionFamily(type) {
+  return type === 'emotes' || type === 'anim-emotes' ? 'emote' : 'sticker';
+}
+
+function expressionFamilyTypes(type) {
+  return expressionFamily(type) === 'emote'
+    ? ['emotes', 'anim-emotes']
+    : ['stickers', 'anim-stickers'];
+}
+
+function nameTakenByAnotherExpression(type, name, excludeId = '') {
+  const [firstType, secondType] = expressionFamilyTypes(type);
+  const current = db.prepare(`SELECT id FROM expressions
+    WHERE type IN (?, ?) AND name = ? COLLATE NOCASE AND id != ? LIMIT 1`)
+    .get(firstType, secondType, name, excludeId);
+  if (current) return true;
+  return !!db.prepare(`SELECT expression_id FROM expression_name_aliases
+    WHERE family = ? AND name = ? AND expression_id != ?`)
+    .get(expressionFamily(type), name, excludeId);
 }
 
 function canManageType(user, type) {
@@ -336,9 +359,21 @@ router.post('/:type', authenticateToken, (req, res) => {
     if (err) return res.status(400).json({ error: err.message });
     if (!req.file || !req.expressionMeta) return res.status(400).json({ error: 'File and name are required' });
 
+    if (nameTakenByAnotherExpression(type, req.expressionMeta.name)) {
+      fs.unlink(req.file.path, () => {});
+      return res.status(409).json({ error: `An expression named "${req.expressionMeta.name}" already exists in ${type}` });
+    }
+
     const processed = await processExpressionUpload(type, req.file);
 
     try {
+      // Check again after the asynchronous image work, before the synchronous
+      // insert; another rename may have reserved this name in the meantime.
+      if (nameTakenByAnotherExpression(type, req.expressionMeta.name)) {
+        const conflict = new Error('Expression name is reserved by an older name');
+        conflict.code = 'EXPRESSION_NAME_CONFLICT';
+        throw conflict;
+      }
       db.prepare(`
         INSERT INTO expressions (id, name, type, file_url, variants_json, mime_type, file_size, created_by)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -358,6 +393,7 @@ router.post('/:type', authenticateToken, (req, res) => {
       }
       const insertMsg = String(insertErr?.message || '');
       if (
+        insertErr?.code === 'EXPRESSION_NAME_CONFLICT' ||
         insertMsg.includes('idx_expressions_name_type') ||
         insertMsg.includes('UNIQUE constraint failed: expressions.name, expressions.type')
       ) {
@@ -393,11 +429,29 @@ router.patch('/:id', authenticateToken, (req, res) => {
   const nextName = sanitizeName(req.body?.name);
   if (!nextName) return res.status(400).json({ error: 'Name is required' });
 
+  if (row.name !== nextName && nameTakenByAnotherExpression(row.type, nextName, row.id)) {
+    return res.status(409).json({ error: `An expression named "${nextName}" already exists in ${row.type}` });
+  }
+  if (row.name !== nextName && nameTakenByAnotherExpression(row.type, row.name, row.id)) {
+    return res.status(409).json({ error: `Cannot rename "${row.name}" while another expression uses that name` });
+  }
+
   try {
-    db.prepare('UPDATE expressions SET name = ? WHERE id = ?').run(nextName, req.params.id);
+    if (row.name !== nextName) {
+      db.transaction(() => {
+        // Renaming back to one of this expression's earlier names is allowed.
+        // Remove that alias before making it canonical again.
+        db.prepare('DELETE FROM expression_name_aliases WHERE expression_id = ? AND family = ? AND name = ?')
+          .run(row.id, expressionFamily(row.type), nextName);
+        db.prepare('UPDATE expressions SET name = ? WHERE id = ?').run(nextName, row.id);
+        db.prepare('INSERT INTO expression_name_aliases (expression_id, family, name) VALUES (?, ?, ?)')
+          .run(row.id, expressionFamily(row.type), row.name);
+      })();
+    }
   } catch (err) {
     const errMsg = String(err?.message || '');
     if (
+      errMsg.includes('expression_name_aliases') ||
       errMsg.includes('idx_expressions_name_type') ||
       errMsg.includes('UNIQUE constraint failed: expressions.name, expressions.type')
     ) {
