@@ -42,6 +42,42 @@ const authLimiter = rateLimit({
   legacyHeaders: false,
 });
 
+// Account claim mutations can check a local credential or owner setup token.
+// Keep their attempt budget separate from sign-in and from the status request
+// made whenever Realm Settings opens.
+const claimLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  message: { error: 'Too many account claim attempts, please try again later' },
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: getAuthenticatedRateLimitKey,
+});
+
+// Central assertions are short-lived and bound to this Realm. Joining and
+// reconnecting must not spend the credential-guessing or claim attempt budget.
+const centralExchangeLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 120,
+  message: { error: 'Too many Realm sign-in requests, please try again shortly' },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+const authStatusPaths = new Set(['/me', '/needs-admin', '/account-claim']);
+
+function authRouteLimiter(req, res, next) {
+  // The general API limiter still applies to these routine reads.
+  if (req.method === 'GET' && authStatusPaths.has(req.path)) return next();
+  if (req.method === 'POST') {
+    if (req.path === '/central') return centralExchangeLimiter(req, res, next);
+    if (req.path === '/claim-admin' || req.path.startsWith('/account-claim/')) {
+      return claimLimiter(req, res, next);
+    }
+  }
+  return authLimiter(req, res, next);
+}
+
 // Message search — secure-mode search decrypts in bulk, so keep this tight.
 const searchLimiter = rateLimit({
   windowMs: 60 * 1000,
@@ -52,4 +88,4 @@ const searchLimiter = rateLimit({
   keyGenerator: getAuthenticatedRateLimitKey,
 });
 
-module.exports = { apiLimiter, authLimiter, searchLimiter };
+module.exports = { apiLimiter, authLimiter, authRouteLimiter, searchLimiter };

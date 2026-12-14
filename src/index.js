@@ -613,9 +613,9 @@ app.use('/whip', createLiveKitIngressHttpProxy(pteroLog));
 app.use('/', landingRoutes);
 
 // ── REST Routes ────────────────────────────────────────────────────────────────
-const { apiLimiter, authLimiter } = require('./middleware/rateLimits');
+const { apiLimiter, authRouteLimiter } = require('./middleware/rateLimits');
 app.use('/api', apiLimiter);
-app.use('/api/auth',     authLimiter, authRoutes);
+app.use('/api/auth',     authRouteLimiter, authRoutes);
 app.use('/api/channels', authenticateToken, channelRoutes);
 app.use('/api/messages', authenticateToken, messageRoutes);
 app.use('/api/server',   serverRoutes); // public info endpoint

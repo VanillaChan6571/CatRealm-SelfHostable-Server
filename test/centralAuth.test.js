@@ -5,7 +5,7 @@ const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const { authenticator } = require('otplib');
 const localTotp = require('../src/lib/localTotp');
-const { loadModule, makeDatabase } = require('./helpers');
+const { loadModule, makeDatabase, makeSocketHarness } = require('./helpers');
 
 test('new local account usernames require four characters while existing short accounts can log in', async t => {
   const db = makeDatabase();
@@ -207,6 +207,13 @@ test('Central Realm renewal, admin claim, and revocation respect the original ve
   const realmOrigin = 'https://realm.example';
   const assertion = jwt.sign({ type: 'realm_assertion', aud: realmOrigin, sub: 'central-alice' }, 'synthetic-central-secret');
   let centralRevoked = false;
+  const sockets = makeSocketHarness(db, {
+    overrides: { '../lib/centralRealmSession': {
+      centralAuthUntil: () => null,
+      disconnectCentralSocketAtExpiry: () => {},
+    } },
+  });
+  assert.equal(sockets.socket.authUser.role, 'member');
   const axios = {
     get: async () => ({ data: {
       valid: !centralRevoked,
@@ -226,6 +233,7 @@ test('Central Realm renewal, admin claim, and revocation respect the original ve
     '../usernameBlocklist': { isBlockedUsername: () => false },
     '../settings': { getSetting: (_key, fallback) => fallback },
     '../lib/auditLog': { AUDIT_ACTIONS: {}, logAuditAction: () => {} },
+    '../socket/handler': sockets.api,
   }, { process: { env: {
     AUTH_SERVER_URL: 'https://auth.catrealm.app', PUBLIC_SERVER_URL: realmOrigin,
   } } });
@@ -270,6 +278,13 @@ test('Central Realm renewal, admin claim, and revocation respect the original ve
   });
   assert.equal(claim.status, 200);
   assert.equal(jwt.verify(claim.body.token, secret).exp, original.exp);
+  assert.equal(sockets.socket.authUser.role, 'owner', 'claiming owner refreshes the connected socket');
+  assert.equal(sockets.socket.user.is_owner, 1);
+  assert.ok(sockets.socket.authUser.permission_keys.includes('ADMINISTRATOR'));
+  assert.ok(sockets.events.some(({ event }) => event === 'permissions:changed'));
+  const presence = sockets.events.filter(({ event }) => event === 'presence:update').at(-1);
+  assert.equal(presence.data.find(user => user.id === 'alice')?.isOwner, true,
+    'presence shows the owner crown without reconnecting');
 
   const now = Math.floor(Date.now() / 1000);
   const legacyToken = jwt.sign({ id: 'alice', account_type: 'central', iat: now, exp: now + 600 }, secret);

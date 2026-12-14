@@ -595,6 +595,11 @@ router.post('/claim-admin', authenticateToken, (req, res) => {
     ? signCentralRealmToken(tokenPayload, JWT_SECRET, req.centralAuthUntil)
     : jwt.sign(tokenPayload, JWT_SECRET, { expiresIn: '7d' });
 
+  // Existing sockets keep their authenticated role until this refreshes them.
+  // The event also updates presence metadata and prompts clients to refetch
+  // their permissions and member lists.
+  require('../socket/handler').emitPermissionsChanged();
+
   res.json({
     token: newToken,
     user: {
