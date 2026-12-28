@@ -1,9 +1,9 @@
 # Built straight from the official Node image: upstream pterodactyl/yolks stops
 # at nodejs_20, so the user, packages and entrypoint it provided live here now.
-ARG NODE_VERSION=24.22.2
+ARG NODE_VERSION=24.24.0
 ARG BASE_IMAGE=node:${NODE_VERSION}-alpine
 ARG LIVEKIT_VERSION=1.14.1
-ARG LIVEKIT_INGRESS_VERSION=1.5.0
+ARG LIVEKIT_INGRESS_VERSION=1.7.0
 FROM ${BASE_IMAGE}
 
 ARG LIVEKIT_VERSION
@@ -90,7 +90,7 @@ RUN set -eux; \
   rm -f /tmp/livekit.tar.gz; \
   chmod 0755 /usr/local/bin/livekit-server; \
   git clone --depth 1 --branch "v${LIVEKIT_INGRESS_VERSION}" https://github.com/livekit/ingress.git /tmp/livekit-ingress; \
-  (cd /tmp/livekit-ingress && CGO_ENABLED=1 GO111MODULE=on go build -a -o /usr/local/bin/ingress ./cmd/server); \
+  (cd /tmp/livekit-ingress && GOTOOLCHAIN=auto CGO_ENABLED=1 GO111MODULE=on go build -a -o /usr/local/bin/ingress ./cmd/server); \
   rm -rf /tmp/livekit-ingress; \
   chmod 0755 /usr/local/bin/ingress; \
   /usr/local/bin/yt-dlp --version; \

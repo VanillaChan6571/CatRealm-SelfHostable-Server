@@ -17,9 +17,10 @@ The Dockerfile lives at:
 The GitHub Actions workflow publishes these tags to GHCR:
 
 - `ghcr.io/vanillachan6571/catrealm-selfhostable-server-yolk:nodejs_24` (recommended, Node.js 24 LTS)
+- `ghcr.io/vanillachan6571/catrealm-selfhostable-server-yolk:nodejs_26` (preview of the next runtime, not offered by the egg yet)
 - `ghcr.io/vanillachan6571/catrealm-selfhostable-server-yolk:nodejs_20` (legacy, for servers that have not switched yet)
 
-The Node 24 image builds directly on the official `node:24-alpine` image, because the upstream Pterodactyl yolks stop at Node 20.
+The Node 24 and 26 images build directly on the official `node` Alpine images, because the upstream Pterodactyl yolks stop at Node 20.
 
 ## Why this exists
 
@@ -88,7 +89,7 @@ If you want to publish your own image instead of using GHCR:
 ```bash
 docker build \
   -f docker/pterodactyl-yolk/Dockerfile \
-  --build-arg NODE_VERSION=24.22.2 \
+  --build-arg NODE_VERSION=24.24.0 \
   -t your-registry/catrealm-selfhostable-server-yolk:nodejs_24 \
   .
 ```
