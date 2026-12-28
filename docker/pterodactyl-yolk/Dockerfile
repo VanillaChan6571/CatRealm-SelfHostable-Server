@@ -2,7 +2,7 @@
 # at nodejs_20, so the user, packages and entrypoint it provided live here now.
 ARG NODE_VERSION=24.22.2
 ARG BASE_IMAGE=node:${NODE_VERSION}-alpine
-ARG LIVEKIT_VERSION=1.13.11
+ARG LIVEKIT_VERSION=1.14.1
 ARG LIVEKIT_INGRESS_VERSION=1.5.0
 FROM ${BASE_IMAGE}
 
