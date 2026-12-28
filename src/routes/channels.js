@@ -12,7 +12,13 @@ const {
   computeUserChannelPermissions,
   computeUserChannelPermissionKeys,
 } = require('../permissions');
-const { broadcastChannelUpdate, emitMessage, emitPermissionsChanged } = require('../socket/handler');
+const {
+  broadcastChannelUpdate,
+  emitChannelLifecycleEvent,
+  visibleChannelSocketIds,
+  emitMessage,
+  emitPermissionsChanged,
+} = require('../socket/handler');
 const { getSetting } = require('../settings');
 const { encryptMessageContent, decryptMessageRows } = require('../messageCrypto');
 const {
@@ -190,6 +196,7 @@ router.post('/', (req, res) => {
   });
   queueChannelCreatedEvent(channel);
   broadcastChannelUpdate();
+  emitChannelLifecycleEvent('channel:created', channel, req.user.id);
   res.status(201).json(channel);
 });
 
@@ -208,6 +215,7 @@ router.delete('/:id', (req, res) => {
     JOIN channel_items i ON i.id = a.item_id
     WHERE i.channel_id = ?
   `).all(channel.id).map((row) => row.url);
+  const lifecycleRecipients = visibleChannelSocketIds(channel);
   queueChannelDeletedEvent(channel);
   db.prepare('DELETE FROM channels WHERE id = ?').run(req.params.id);
   removeLocalUploads(process.env.UGC_IMAGES_DIR || path.join(__dirname, '../../data/ugc/images'), attachmentUrls);
@@ -218,6 +226,7 @@ router.delete('/:id', (req, res) => {
     details: { name: channel.name, type: channel.type },
   });
   broadcastChannelUpdate();
+  emitChannelLifecycleEvent('channel:deleted', channel, req.user.id, lifecycleRecipients);
   res.json({ success: true });
 });
 
@@ -315,6 +324,7 @@ router.post('/:id/duplicate', (req, res) => {
   });
   queueChannelCreatedEvent(newChannel);
   broadcastChannelUpdate();
+  emitChannelLifecycleEvent('channel:created', newChannel, req.user.id);
   res.status(201).json(newChannel);
 });
 

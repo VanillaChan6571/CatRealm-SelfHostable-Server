@@ -558,7 +558,7 @@ test('deleting a tracker issue or channel removes its attachment files', async (
   const channelFile = addAttachment(second.id, 'cleanup-channel.txt');
   const channels = loadModule('src/routes/channels.js', {
     '../db': db,
-    '../socket/handler': { broadcastChannelUpdate() {} },
+    '../socket/handler': { broadcastChannelUpdate() {}, visibleChannelSocketIds() { return []; }, emitChannelLifecycleEvent() {} },
     '../settings': {},
     '../messageCrypto': {},
     '../webhooks': { queueChannelDeletedEvent() {} },

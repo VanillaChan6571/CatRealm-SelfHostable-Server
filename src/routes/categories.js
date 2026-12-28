@@ -3,7 +3,7 @@ const { randomUUID } = require('crypto');
 const db = require('../db');
 const permissionModel = require('../permissionModel');
 const { PERMISSIONS, hasPermission } = require('../permissions');
-const { broadcastChannelUpdate, emitPermissionsChanged } = require('../socket/handler');
+const { broadcastChannelUpdate, emitPermissionsChanged, emitServerEvent } = require('../socket/handler');
 const {
   WEBHOOK_SCOPE_CATEGORY,
   listWebhooks,
@@ -71,6 +71,7 @@ router.post('/', (req, res) => {
     details: { name: category.name },
   });
   broadcastChannelUpdate();
+  emitServerEvent('category:created', { categoryId: category.id, actorId: req.user.id });
   res.status(201).json(category);
 });
 
@@ -122,6 +123,7 @@ router.delete('/:id', (req, res) => {
       targetId: category.id,
       details: { name: category.name },
     });
+    emitServerEvent('category:deleted', { categoryId: category.id, actorId: req.user.id });
   }
   emitPermissionsChanged();
   res.json({ success: true });

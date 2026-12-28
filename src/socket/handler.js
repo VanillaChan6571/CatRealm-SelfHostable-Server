@@ -1095,6 +1095,7 @@ function setupSocketHandlers(io) {
       io.to(`voice:${channelId}`).emit('voice:sync', {
         channelId,
         users: Array.from(room.values()).map((e) => e.user),
+        liveUserIds: getVoiceLiveUserIds(channelId),
       });
       emitVoiceRoomSync(io, channelId);
       if (typeof ack === 'function') ack({ ok: true });
@@ -1157,7 +1158,8 @@ function setupSocketHandlers(io) {
         deafened: !!sourceEntry.deafened,
       };
 
-      leaveVoiceRoom(io, targetSocket, fromChannelId, userId);
+      // `moved` lets clients play the moved sound instead of leave and join.
+      leaveVoiceRoom(io, targetSocket, fromChannelId, userId, { moved: true });
 
       let targetRoom = voiceRooms.get(toChannelId);
       if (!targetRoom) {
@@ -1189,8 +1191,8 @@ function setupSocketHandlers(io) {
         you: userId,
       };
       targetSocket.emit('voice:users', payload);
-      targetSocket.emit('voice:join:ok', payload);
-      targetSocket.to(`voice:${toChannelId}`).emit('voice:user-joined', { channelId: toChannelId, user: movedVoiceUser });
+      targetSocket.emit('voice:join:ok', { ...payload, moved: true });
+      targetSocket.to(`voice:${toChannelId}`).emit('voice:user-joined', { channelId: toChannelId, user: movedVoiceUser, moved: true });
       emitVoiceRoomCount(io, toChannelId);
       emitVoiceRoomSync(io, toChannelId);
       if (userId !== user.id) {
@@ -2487,6 +2489,28 @@ function broadcastChannelUpdate({ userId } = {}) {
   }
 }
 
+// Lifecycle events use the same visibility rules as channel:list. Capture the
+// recipients before deleting a channel, while its permission overwrites still
+// exist; a deleted channel can no longer be checked for visibility afterward.
+function visibleChannelSocketIds(channel) {
+  if (!ioInstance || !channel) return [];
+  const socketIds = [];
+  for (const [socketId, socket] of ioInstance.sockets.sockets) {
+    if (socket.user && filterChannelsForUser(socket.user, [channel]).length) {
+      socketIds.push(socketId);
+    }
+  }
+  return socketIds;
+}
+
+function emitChannelLifecycleEvent(event, channel, actorId, socketIds = visibleChannelSocketIds(channel)) {
+  if (!ioInstance || !channel) return;
+  const payload = { channelId: channel.id, categoryId: channel.category_id ?? null, actorId };
+  for (const socketId of socketIds) {
+    ioInstance.sockets.sockets.get(socketId)?.emit(event, payload);
+  }
+}
+
 function emitToChannel(channelId, event, data) {
   if (!ioInstance) return;
   ioInstance.to(channelId).emit(event, data);
@@ -2508,6 +2532,8 @@ function emitToChannelEach(channelId, event, build) {
 
 module.exports = setupSocketHandlers;
 module.exports.broadcastChannelUpdate = broadcastChannelUpdate;
+module.exports.visibleChannelSocketIds = visibleChannelSocketIds;
+module.exports.emitChannelLifecycleEvent = emitChannelLifecycleEvent;
 module.exports.emitMessage = emitMessage;
 module.exports.emitToChannel = emitToChannel;
 module.exports.emitToChannelEach = emitToChannelEach;
@@ -2953,7 +2979,7 @@ function broadcastTheaterQueueAndSync(channelId) {
   if (ioInstance) emitTheaterSync(ioInstance, channelId, true);
 }
 
-function leaveVoiceRoom(io, socket, channelId, userId) {
+function leaveVoiceRoom(io, socket, channelId, userId, { moved = false } = {}) {
   const room = voiceRooms.get(channelId);
   if (!room) {
     if (socket.currentVoiceChannel === channelId) {
@@ -2973,7 +2999,7 @@ function leaveVoiceRoom(io, socket, channelId, userId) {
   room.delete(userId);
   setVoiceLiveState(io, channelId, userId, false);
   socket.leave(`voice:${channelId}`);
-  io.to(`voice:${channelId}`).emit('voice:user-left', { channelId, userId });
+  io.to(`voice:${channelId}`).emit('voice:user-left', moved ? { channelId, userId, moved } : { channelId, userId });
   if (room.size > 0) {
     emitVoiceRoomCount(io, channelId);
     emitVoiceRoomSync(io, channelId);
