@@ -1,12 +1,14 @@
 const router = require('express').Router();
 const axios = require('axios');
+const { pipeline } = require('node:stream/promises');
 const { verifyEmbedProxyToken, isAllowedEmbedProxyHost } = require('../embedProxyToken');
 
 const MAX_REDIRECTS = 3;
 
-async function fetchProxyStream(url, rangeHeader, depth = 0) {
+async function fetchProxyStream(url, rangeHeader, signal, depth = 0) {
   const response = await axios.get(url, {
     timeout: 12000,
+    signal,
     responseType: 'stream',
     maxRedirects: 0,
     validateStatus: (status) => status >= 200 && status < 400,
@@ -18,18 +20,23 @@ async function fetchProxyStream(url, rangeHeader, depth = 0) {
   });
 
   if (response.status >= 300 && response.status < 400) {
-    if (depth >= MAX_REDIRECTS) {
-      throw new Error('Too many redirects');
+    let nextUrl;
+    try {
+      if (depth >= MAX_REDIRECTS) {
+        throw new Error('Too many redirects');
+      }
+      const location = response.headers.location;
+      if (!location) {
+        throw new Error('Redirect without location');
+      }
+      nextUrl = new URL(location, url);
+      if (!isAllowedEmbedProxyHost(nextUrl.hostname)) {
+        throw new Error('Redirect target not allowed');
+      }
+    } finally {
+      response.data?.destroy();
     }
-    const location = response.headers.location;
-    if (!location) {
-      throw new Error('Redirect without location');
-    }
-    const nextUrl = new URL(location, url);
-    if (!isAllowedEmbedProxyHost(nextUrl.hostname)) {
-      throw new Error('Redirect target not allowed');
-    }
-    return fetchProxyStream(nextUrl.toString(), rangeHeader, depth + 1);
+    return fetchProxyStream(nextUrl.toString(), rangeHeader, signal, depth + 1);
   }
 
   return response;
@@ -71,28 +78,37 @@ async function handleProxyRequest(req, res, headOnly = false) {
     return res.status(403).json({ error: 'Invalid or expired token' });
   }
 
+  const controller = new AbortController();
+  let upstream;
+  const onClose = () => {
+    if (res.writableFinished) return;
+    controller.abort();
+    upstream?.data?.destroy();
+  };
+  res.once('close', onClose);
+
   try {
-    const upstream = await fetchProxyStream(verified.url, req.headers.range ? String(req.headers.range) : null);
+    upstream = await fetchProxyStream(verified.url, req.headers.range ? String(req.headers.range) : null, controller.signal);
+    if (controller.signal.aborted || res.destroyed) return;
     res.status(upstream.status || 200);
     applyResponseHeaders(res, upstream.headers);
 
     if (headOnly) {
-      if (upstream.data && typeof upstream.data.destroy === 'function') {
-        upstream.data.destroy();
-      }
+      upstream.data.destroy();
       return res.end();
     }
 
-    upstream.data.on('error', () => {
-      if (!res.headersSent) {
-        res.status(502);
-      }
-      res.end();
-    });
-    upstream.data.pipe(res);
-    return undefined;
+    await pipeline(upstream.data, res);
   } catch {
+    if (controller.signal.aborted || res.destroyed) return;
+    if (res.headersSent) {
+      res.destroy();
+      return;
+    }
     return res.status(502).json({ error: 'Unable to fetch media' });
+  } finally {
+    res.off('close', onClose);
+    upstream?.data?.destroy();
   }
 }
 
