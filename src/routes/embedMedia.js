@@ -6,18 +6,24 @@ const { verifyEmbedProxyToken, isAllowedEmbedProxyHost } = require('../embedProx
 const MAX_REDIRECTS = 3;
 
 async function fetchProxyStream(url, rangeHeader, signal, depth = 0) {
-  const response = await axios.get(url, {
-    timeout: 12000,
-    signal,
-    responseType: 'stream',
-    maxRedirects: 0,
-    validateStatus: (status) => status >= 200 && status < 400,
-    headers: {
-      'User-Agent': 'CatRealm-EmbedProxy/1.0',
-      Accept: 'video/*,image/*,audio/*,*/*;q=0.8',
-      ...(rangeHeader ? { Range: rangeHeader } : {}),
-    },
-  });
+  let response;
+  try {
+    response = await axios.get(url, {
+      timeout: 12000,
+      signal,
+      responseType: 'stream',
+      maxRedirects: 0,
+      validateStatus: (status) => status >= 200 && status < 400,
+      headers: {
+        'User-Agent': 'CatRealm-EmbedProxy/1.0',
+        Accept: 'video/*,image/*,audio/*,*/*;q=0.8',
+        ...(rangeHeader ? { Range: rangeHeader } : {}),
+      },
+    });
+  } catch (error) {
+    error.response?.data?.destroy();
+    throw error;
+  }
 
   if (response.status >= 300 && response.status < 400) {
     let nextUrl;

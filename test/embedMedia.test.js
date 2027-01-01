@@ -106,3 +106,19 @@ test('a rejected redirect also closes its upstream response', async (t) => {
   assert.equal(response.statusCode, 502);
   assert.equal(redirect.destroyed, true);
 });
+
+test('a rejected upstream HTTP response closes its response stream', async (t) => {
+  const rejected = new PassThrough();
+  const port = await startProxy(t, async () => {
+    const error = new Error('upstream returned 404');
+    error.response = { status: 404, data: rejected };
+    throw error;
+  });
+
+  const response = await new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port, path: proxyPath() }, resolve).on('error', reject);
+  });
+  for await (const _chunk of response) {} // Drain the 502 response.
+  assert.equal(response.statusCode, 502);
+  assert.equal(rejected.destroyed, true);
+});
